@@ -8,18 +8,19 @@
 #include <glob.h>
 #endif
 
-const char *quote_arg = "\"";
-const char *concat_arg = ":";
-const char *concat_quote_arg = "+";
-const char *concat_file_arg = "/";
+static const char *quote_arg = "\"";
+static const char *concat_arg = ":";
+static const char *concat_quote_arg = "+";
+static const char *concat_file_arg = "/";
 #define add_quote_arg(arg_) do { vec_add(*args_ref, quote_arg); vec_add(*args_ref, (arg_)); } while(0)
 #define add_plain_arg(arg_) vec_add(*args_ref, (arg_))
 #define add_concat_file_arg(arg_, arg2_) do { vec_add(*args_ref, concat_file_arg); vec_add(*args_ref, (arg_)); vec_add(*args_ref, (arg2_)); } while(0)
 #define add_concat_arg(arg_, arg2_) do { vec_add(*args_ref, concat_arg); vec_add(*args_ref, (arg_)); vec_add(*args_ref, (arg2_)); } while(0)
 #define add_concat_quote_arg(arg_, arg2_) do { vec_add(*args_ref, concat_quote_arg); vec_add(*args_ref, (arg_)); vec_add(*args_ref, (arg2_)); } while(0)
 
+
 static char *assemble_linker_command(const char **args, bool extra_quote);
-static int assemble_link_arguments(const char **arguments, unsigned len);
+static int assemble_link_arguments(const char **arguments, int len);
 
 static inline bool is_no_pie(RelocModel reloc)
 {
@@ -50,12 +51,47 @@ static const char *ld_target(ArchType arch_type)
 	UNREACHABLE
 }
 
-static void linker_setup_windows(const char ***args_ref, Linker linker_type, const char *output_file)
+static const char *win_subsystem_name(WinSubsystem subsystem)
 {
-	add_plain_arg(compiler.build.win.use_win_subsystem ? "/SUBSYSTEM:WINDOWS" : "/SUBSYSTEM:CONSOLE");
+	switch (subsystem)
+	{
+		case WIN_SUBSYSTEM_WINDOWS:
+			return "WINDOWS";
+		case WIN_SUBSYSTEM_NATIVE:
+			return "NATIVE";
+		case WIN_SUBSYSTEM_POSIX:
+			return "POSIX";
+		case WIN_SUBSYSTEM_BOOT_APPLICATION:
+			return "BOOT_APPLICATION";
+		case WIN_SUBSYSTEM_EFI_APPLICATION:
+			return "EFI_APPLICATION";
+		case WIN_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER:
+			return "EFI_BOOT_SERVICE_DRIVER";
+		case WIN_SUBSYSTEM_EFI_ROM:
+			return "EFI_ROM";
+		case WIN_SUBSYSTEM_EFI_RUNTIME_DRIVER:
+			return "EFI_RUNTIME_DRIVER";
+		case WIN_SUBSYSTEM_CONSOLE:
+		default:
+			return "CONSOLE";
+	}
+}
+
+static void linker_setup_windows(const char ***args_ref, Linker linker_type UNUSED, const char *output_file)
+{
+	add_concat_arg("/SUBSYSTEM:", win_subsystem_name(compiler.build.win.subsystem));
 	if (link_libc()) linking_add_link(&compiler.linking, "dbghelp");
-	if (linker_type == LINKER_CC) return;
-	//add_arg("/MACHINE:X64");
+	add_plain_arg(compiler.platform.arch == ARCH_TYPE_ARM ? "/MACHINE:ARM" : compiler.platform.arch == ARCH_TYPE_AARCH64 ? "/MACHINE:ARM64" 
+		: compiler.platform.arch == ARCH_TYPE_X86 ? "/MACHINE:X86" : "/MACHINE:X64");
+	const char *suffix = NULL;
+	switch (compiler.platform.arch)
+	{
+		case ARCH_TYPE_ARM: suffix = "arm"; break;
+		case ARCH_TYPE_AARCH64: suffix = "arm64"; break;
+		case ARCH_TYPE_X86_64: suffix = "x64"; break;
+		case ARCH_TYPE_X86: suffix = "x86"; break;
+		default: break;
+	}
 	bool is_debug = false;
 	switch (compiler.build.debug_info)
 	{
@@ -94,12 +130,18 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 
 	if (!compiler.build.win.sdk && !compiler.build.win.vs_dirs)
 	{
-		const char *path = windows_cross_compile_library();
+		const char *path = suffix ? windows_cross_compile_library(suffix) : NULL;
 		if (!path && !windows_get_sdk())
 		{
-			BuildOptions options = { .verbosity_level = (compiler.build.silent || compiler.build.quiet) ? -1 : 0 };
+			const char **auto_archs = NULL;
+			if (suffix) vec_add(auto_archs, suffix);
+			BuildOptions options = {
+				.verbosity_level = (compiler.build.silent || compiler.build.quiet) ? -1 : 0,
+				.fetch_accept_license = false,
+				.fetch_sdk_archs = auto_archs,
+			};
 			fetch_winsdk(&options);
-			path = windows_cross_compile_library();
+			path = suffix ? windows_cross_compile_library(suffix) : NULL;
 		}
 		// Note that path here may be allocated on the string scratch buffer.
 		if (path)
@@ -107,16 +149,6 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 			if (!compiler.build.quiet && !compiler.build.silent)
 			{
 				OUTF("Using MSVC SDK at: %s\n", path);
-			}
-
-			const char *suffix = NULL;
-			switch (compiler.platform.arch)
-			{
-				case ARCH_TYPE_ARM: suffix = "arm"; break;
-				case ARCH_TYPE_AARCH64: suffix = "arm64"; break;
-				case ARCH_TYPE_X86_64: suffix = "x64"; break;
-				case ARCH_TYPE_X86: suffix = "x86"; break;
-				default: break;
 			}
 
 			if (suffix)
@@ -128,10 +160,6 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 					// If we only use the msvc cross compile on windows, we
 					// avoid linking with dynamic debug dlls.
 					link_with_dynamic_debug_libc = false;
-				}
-				else
-				{
-					free(full_path);
 				}
 			}
 		}
@@ -151,8 +179,8 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 			const char *c = strstr(compiler.build.win.vs_dirs, ";");
 			int len = (int)(c - compiler.build.win.vs_dirs);
 			if (!c || !len) error_exit("''win-vs-dirs' override was invalid.");
-			char *um = str_printf("%.*s\\um\\x64", len, compiler.build.win.vs_dirs);
-			char *ucrt = str_printf("%.*s\\ucrt\\x64", len, compiler.build.win.vs_dirs);
+			char *um = str_printf("%.*s\\um\\%s", len, compiler.build.win.vs_dirs, suffix);
+			char *ucrt = str_printf("%.*s\\ucrt\\%s", len, compiler.build.win.vs_dirs, suffix);
 			c++;
 			if (!file_is_dir(um) || !file_is_dir(ucrt) || !file_is_dir(c))
 			{
@@ -169,8 +197,8 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 
 			if (!file_is_dir(windows_sdk->vs_library_path)) error_exit("Failed to find windows sdk.");
 
-			char *um = str_printf("%s\\um\\x64", windows_sdk->windows_sdk_path);
-			char *ucrt = str_printf("%s\\ucrt\\x64", windows_sdk->windows_sdk_path);
+			char *um = str_printf("%s\\um\\%s", windows_sdk->windows_sdk_path, suffix);
+			char *ucrt = str_printf("%s\\ucrt\\%s", windows_sdk->windows_sdk_path, suffix);
 
 			add_concat_quote_arg("/LIBPATH:", um);
 			add_concat_quote_arg("/LIBPATH:", ucrt);
@@ -217,6 +245,12 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 	linking_add_link(&compiler.linking, "ws2_32");
 	linking_add_link(&compiler.linking, "legacy_stdio_definitions");
 
+	// Windows ARM64 has setjmpex instead of setjmp and intrinsic_setjmp
+	if (compiler.platform.arch == ARCH_TYPE_AARCH64)
+	{
+		add_plain_arg("/alternatename:_setjmp=_setjmpex");
+		add_plain_arg("/alternatename:__intrinsic_setjmp=_setjmpex");
+	}
 	// Do not link any.
 	if (crt_linking == WIN_CRT_NONE) return;
 
@@ -259,12 +293,37 @@ static void linker_setup_windows(const char ***args_ref, Linker linker_type, con
 	add_plain_arg("/NOLOGO");
 }
 
-static void linker_setup_macos(const char ***args_ref, Linker linker_type)
+static void _linker_setup_darwin_version(const char ***args_ref, DarwinSDK *sdk, const char *min_version, const char *sdk_version)
 {
+	if (min_version)
+	{
+		add_plain_arg(min_version);
+	}
+	else
+	{
+		add_plain_arg(str_printf("%d.%d.0", sdk->min_deploy_target.major, sdk->min_deploy_target.minor));
+	}
+	if (sdk_version)
+	{
+		add_plain_arg(sdk_version);
+	}
+	else
+	{
+		add_plain_arg(str_printf("%d.%d", sdk->deploy_target.major, sdk->deploy_target.minor));
+	}
+
+}
+static void linker_setup_darwin(const char ***args_ref, Linker linker_type)
+{
+	bool is_ios = compiler.platform.os == OS_TYPE_IOS;
+	bool is_macos = !is_ios;
 	if (linker_type == LINKER_CC)
 	{
 		add_plain_arg("-target");
 		add_plain_arg(compiler.platform.target_triple);
+		add_plain_arg("-isysroot");
+		add_plain_arg(compiler.platform.os == is_ios ? compiler.build.ios.sysroot : compiler.build.macos.sysroot);
+		if (strip_unused() && compiler.build.type == TARGET_TYPE_EXECUTABLE) add_plain_arg("-Wl,-dead_strip");
 		return;
 	}
 	add_plain_arg("-arch");
@@ -277,37 +336,39 @@ static void linker_setup_macos(const char ***args_ref, Linker linker_type)
 
 	// Skip if no libc.
 	if (!link_libc()) return;
-
-	if (!compiler.build.macos.sdk)
+	if (!compiler.build.macos.sdk && is_macos)
 	{
 		error_exit("Cannot crosslink MacOS without providing --macos-sdk.");
 	}
+	if (!compiler.build.ios.sdk && is_ios)
+	{
+		error_exit("Cannot crosslink iOS without providing --ios-sdk.");
+	}
 	linking_add_link(&compiler.linking, "System");
-	if (compiler.linking.link_math) linking_add_link(&compiler.linking, "m");
+	if (compiler.linking.link_math && is_macos) linking_add_link(&compiler.linking, "m");
 	add_plain_arg("-syslibroot");
-	add_quote_arg(compiler.build.macos.sysroot);
-	if (is_no_pie(compiler.platform.reloc_model)) add_plain_arg("-no_pie");
-	if (is_pie(compiler.platform.reloc_model)) add_plain_arg("-pie");
+	add_quote_arg(is_ios ? compiler.build.ios.sysroot : compiler.build.macos.sysroot);
+	if (is_no_pie(compiler.platform.reloc_model) && compiler.platform.os != OS_TYPE_IOS) add_plain_arg("-no_pie");
+	if (is_pie(compiler.platform.reloc_model) || compiler.platform.os == OS_TYPE_IOS) add_plain_arg("-pie");
 	add_plain_arg("-platform_version");
-	add_plain_arg("macos");
-	if (compiler.build.macos.min_version)
+	if (compiler.platform.os == OS_TYPE_IOS)
 	{
-		add_plain_arg(compiler.build.macos.min_version);
+		if (compiler.build.ios.simulator)
+		{
+			add_plain_arg("ios-simulator");
+		}
+		else
+		{
+			add_plain_arg("ios");
+		}
+		_linker_setup_darwin_version(args_ref, compiler.build.ios.sdk, compiler.build.ios.min_version, compiler.build.ios.sdk_version);
 	}
 	else
 	{
-		add_plain_arg(str_printf("%d.%d.0", compiler.build.macos.sdk->macos_min_deploy_target.major, compiler.build.macos.sdk->macos_min_deploy_target.minor));
-	}
-	if (compiler.build.macos.sdk_version)
-	{
-		add_plain_arg(compiler.build.macos.sdk_version);
-	}
-	else
-	{
-		add_plain_arg(str_printf("%d.%d", compiler.build.macos.sdk->macos_deploy_target.major, compiler.build.macos.sdk->macos_deploy_target.minor));
+		add_plain_arg("macos");
+		_linker_setup_darwin_version(args_ref, compiler.build.macos.sdk, compiler.build.macos.min_version, compiler.build.macos.sdk_version);
 	}
 }
-
 
 static const char *find_bsd_crt(void)
 {
@@ -340,7 +401,7 @@ static const char *find_arch_glob_path(const char *glob_path, int file_len)
 	glob_t globbuf;
 	if (!glob(glob_path, 0, NULL, &globbuf))
 	{
-		for (int i = 0; i < globbuf.gl_pathc; i++)
+		for (int i = 0; i < (int)globbuf.gl_pathc; i++)
 		{
 			const char *path = globbuf.gl_pathv[i];
 			// Avoid qemu problems
@@ -348,7 +409,7 @@ static const char *find_arch_glob_path(const char *glob_path, int file_len)
 			    && compiler.platform.arch != ARCH_TYPE_RISCV32
 			    && strstr(path, "riscv")) continue;
 			size_t len = strlen(path);
-			ASSERT(len > file_len);
+			ASSERT(len > (size_t)file_len);
 			const char *res = str_copy(path, len - file_len);
 			globfree(&globbuf);
 			return res;
@@ -468,10 +529,7 @@ static const char *find_linux_crt(void)
 				INFO_LOG("Found crt at %s (arch_linux)", arch_linux_path);
 				return arch_linux_path;
 			}
-			else
-			{
-				INFO_LOG("Skipping %s because it is probably glibc while targeting musl", arch_linux_crt1_path);
-			}
+			INFO_LOG("Skipping %s because it is probably glibc while targeting musl", arch_linux_crt1_path);
 		}
 		if (file_exists(arch_linux_64_crt1_path))
 		{
@@ -541,30 +599,37 @@ static const char *find_linux_ld(void)
 		case LINUX_LIBC_GNU:
 			switch (compiler.platform.arch)
 			{
-				case ARCH_TYPE_ARM: return "/lib/ld-linux.so.3";
-				case ARCH_TYPE_AARCH64: return "/lib/ld-linux-aarch64.so.1";
-				case ARCH_TYPE_MIPS: return "/lib/ld-linux-mipsn8.so.1";
-				case ARCH_TYPE_MIPSEL: return "/lib/ld-linux-mipsn8.so.1";
-				case ARCH_TYPE_MIPS64: return "/lib/ld-linux-mipsn8.so.1";
-				case ARCH_TYPE_MIPS64EL: return "/lib/ld-linux-mipsn8.so.1";
+				case ARCH_TYPE_ARM:
+					return "/lib/ld-linux.so.3";
+				case ARCH_TYPE_AARCH64:
+					return "/lib/ld-linux-aarch64.so.1";
+				case ARCH_TYPE_MIPS:
+				case ARCH_TYPE_MIPSEL:
+				case ARCH_TYPE_MIPS64:
+				case ARCH_TYPE_MIPS64EL:
+					return "/lib/ld-linux-mipsn8.so.1";
 				case ARCH_TYPE_RISCV32:
 				{
-					unsigned flen = compiler.platform.riscv.flen;
+					int flen = compiler.platform.riscv.flen;
 					if (flen == 8) return "/lib/ld-linux-riscv32-ilp32d.so.1";
 					if (flen == 4) return "/lib/ld-linux-riscv32-ilp32f.so.1";
 					return "/lib/ld-linux-riscv32-ilp32.so.1";
 				}
 				case ARCH_TYPE_RISCV64:
 				{
-					unsigned flen = compiler.platform.riscv.flen;
+					int flen = compiler.platform.riscv.flen;
 					if (flen == 8) return "/lib/ld-linux-riscv64-lp64d.so.1";
 					if (flen == 4) return "/lib/ld-linux-riscv64-lp64f.so.1";
 					return "/lib/ld-linux-riscv64-lp64.so.1";
 				}
-				case ARCH_TYPE_SPARCV9: return "/lib/ld-linux.so.2";
-				case ARCH_TYPE_X86: return "/lib64/ld-linux.so.2";
-				case ARCH_TYPE_X86_64: return "/lib64/ld-linux-x86-64.so.2";
-				default: return "/lib/ld-linux-unknown.so.2"; // another placeholder until we have all of them
+				case ARCH_TYPE_SPARCV9:
+					return "/lib/ld-linux.so.2";
+				case ARCH_TYPE_X86:
+					return "/lib64/ld-linux.so.2";
+				case ARCH_TYPE_X86_64:
+					return "/lib64/ld-linux-x86-64.so.2";
+				default:
+					return "/lib/ld-linux-unknown.so.2"; // another placeholder until we have all of them
 			}
 			FALLTHROUGH;
 		default:
@@ -587,6 +652,8 @@ static void linker_setup_linux(const char ***args_ref, Linker linker_type, bool 
 		{
 			add_plain_arg("-rdynamic");
 		}
+		// tcc's linker has no --gc-sections.
+		if (strip_unused() && compiler.build.type == TARGET_TYPE_EXECUTABLE && !cc_is_tcc(find_c_compiler())) add_plain_arg("-Wl,--gc-sections");
 		add_plain_arg("-pthread");
 		return;
 	}
@@ -664,86 +731,132 @@ static void linker_setup_linux(const char ***args_ref, Linker linker_type, bool 
 	add_plain_arg("-L/lib/");
 }
 
+static const char *android_prebuilt_dir;
+
+static const char *android_sysroot_lib_path(const char *api_dir_file)
+{
+	scratch_buffer_clear();
+	scratch_buffer_append(android_prebuilt_dir);
+	scratch_buffer_append("/sysroot/usr/lib/");
+	scratch_buffer_append(compiler.platform.target_triple);
+	if (api_dir_file)
+	{
+		scratch_buffer_append_char('/');
+		scratch_buffer_append_signed_int(compiler.build.android.api_version);
+		if (api_dir_file[0])
+		{
+			scratch_buffer_append_char('/');
+			scratch_buffer_append(api_dir_file);
+		}
+	}
+	return scratch_buffer_copy();
+}
+
+static void android_find_ndk(void)
+{
+	if (compiler.build.android.ndk_path) return;
+	const char *ndk_path = getenv("ANDROID_NDK");
+	if (!ndk_path)
+	{
+		BuildOptions options = {
+			.verbosity_level = (compiler.build.silent || compiler.build.quiet) ? -1 : 0,
+			.fetch_accept_license = false,
+		};
+		ndk_path = fetch_android_ndk(&options);
+	}
+	if (!ndk_path) error_exit("Can't find Android NDK, please set --android-ndk.");
+	compiler.build.android.ndk_path = str_dup(ndk_path);
+}
+
+static void android_setup_ndk(void)
+{
+	android_find_ndk();
+	android_prebuilt_dir = android_ndk_prebuilt_dir(compiler.build.android.ndk_path);
+}
+
+// The emutls runtime (__emutls_get_address) lives in the NDK's compiler-rt builtins.
+static const char *android_find_builtins(void)
+{
+	const char *clang_dir = file_append_path(android_prebuilt_dir, "lib/clang");
+	const char *name = str_printf("libclang_rt.builtins-%s-android.a",
+	                              compiler.platform.arch == ARCH_TYPE_AARCH64 ? "aarch64" : "x86_64");
+	if (file_is_dir(clang_dir))
+	{
+		const char **files = NULL;
+		const char *suffixes[] = { ".a" };
+		file_add_wildcard_files(&files, clang_dir, true, suffixes, 1);
+		FOREACH(const char *, file, files)
+		{
+			char *filename;
+			if (file_namesplit(file, &filename, NULL) && str_eq(filename, name)) return file;
+		}
+	}
+	error_exit("'%s' was not found under '%s'. It is needed for thread locals below Android API %d. "
+	           "Use a complete NDK with --android-ndk, or delete the cached NDK so it is fetched again.",
+	           name, clang_dir, ANDROID_API_ELF_TLS);
+}
+
 static void linker_setup_android(const char ***args_ref, Linker linker_type, bool is_dylib)
 {
-	if (!compiler.build.android.ndk_path)
+	if (!android_uses_ndk())
 	{
 		linker_setup_linux(args_ref, linker_type, is_dylib);
 		return;
 	}
-#ifdef __linux__
-	#define ANDROID_HOST_TAG "linux-x86_64"
-#elif __APPLE__
-	#define ANDROID_HOST_TAG "darwin-x86_64"
-#elif _WIN32
-	#define ANDROID_HOST_TAG "windows-x86_64"
-#else
+#if !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
 	error_exit("Unsupported OS for Android host");
-	#define ANDROID_HOST_TAG "error"
 #endif
+	android_setup_ndk();
 
-	if (is_no_pie(compiler.platform.reloc_model)) add_plain_arg("-no-pie");
-	if (is_pie(compiler.platform.reloc_model)) add_plain_arg("-pie");
-	add_plain_arg("-dynamic-linker"); add_plain_arg("/system/bin/linker64");
+	// Mirrors the NDK clang driver: shared libraries use the _so crt objects and are
+	// loaded into an existing process, so they get neither -pie nor a dynamic linker.
+	if (!is_dylib)
+	{
+		if (is_no_pie(compiler.platform.reloc_model)) add_plain_arg("-no-pie");
+		if (is_pie(compiler.platform.reloc_model)) add_plain_arg("-pie");
+		add_plain_arg("-dynamic-linker"); add_plain_arg("/system/bin/linker64");
+	}
+	add_plain_arg("-z"); add_plain_arg("max-page-size=16384");
+	add_plain_arg("-z"); add_plain_arg("relro");
 
-	if (linker_type == LINKER_CC) add_plain_arg("-nostartfiles");
+	if (linker_type == LINKER_CC)
+	{
+		add_plain_arg("-nostartfiles");
+	}
+	else
+	{
+		// The clang driver adds these itself when it is the linker.
+		add_plain_arg("--eh-frame-hdr");
+		if (compiler.platform.arch == ARCH_TYPE_AARCH64) add_plain_arg("--fix-cortex-a53-843419");
+		// Crash unwinders before API 29 mishandle rosegment (NDK issue 1196).
+		if (compiler.build.android.api_version < 29) add_plain_arg("--no-rosegment");
+		// Packed relocations: SHT_RELR from API 30, Android's RELR tags 28-29, APS2 from 23.
+		// Only lld has these; GNU ld can be a custom linker.
+		const char *custom = compiler.build.linker_type == LINKER_TYPE_CUSTOM ? compiler.build.custom_linker_path : NULL;
+		if (!custom || strstr(custom, "lld"))
+		{
+			int api = compiler.build.android.api_version;
+			if (api >= 28) add_plain_arg("--pack-dyn-relocs=android+relr");
+			else if (api >= 23) add_plain_arg("--pack-dyn-relocs=android");
+			if (api >= 28 && api < 30) add_plain_arg("--use-android-relr-tags");
+		}
+	}
 
-	scratch_buffer_clear();
-	scratch_buffer_append("-L");
-	scratch_buffer_append(compiler.build.android.ndk_path);
-	scratch_buffer_append("/toolchains/llvm/prebuilt/");
-	scratch_buffer_append(ANDROID_HOST_TAG);
-	scratch_buffer_append("/sysroot/usr/lib/");
-	scratch_buffer_append(compiler.platform.target_triple);
-	scratch_buffer_append_char('/');
-	scratch_buffer_append_signed_int(compiler.build.android.api_version);
-	add_plain_arg(scratch_buffer_copy());
+	add_plain_arg(str_cat("-L", android_sysroot_lib_path("")));
+	add_plain_arg(str_cat("-L", android_sysroot_lib_path(NULL)));
+	add_plain_arg(android_sysroot_lib_path(is_dylib ? "crtbegin_so.o" : "crtbegin_dynamic.o"));
+}
 
-	scratch_buffer_clear();
-	scratch_buffer_append("-L");
-	scratch_buffer_append(compiler.build.android.ndk_path);
-	scratch_buffer_append("/toolchains/llvm/prebuilt/");
-	scratch_buffer_append(ANDROID_HOST_TAG);
-	scratch_buffer_append("/sysroot/usr/lib/");
-	scratch_buffer_append(compiler.platform.target_triple);
-	add_plain_arg(scratch_buffer_copy());
-
-	scratch_buffer_clear();
-	scratch_buffer_append(compiler.build.android.ndk_path);
-	scratch_buffer_append("/toolchains/llvm/prebuilt/");
-	scratch_buffer_append(ANDROID_HOST_TAG);
-	scratch_buffer_append("/sysroot/usr/lib/");
-	scratch_buffer_append(compiler.platform.target_triple);
-	scratch_buffer_append_char('/');
-	scratch_buffer_append_signed_int(compiler.build.android.api_version);
-	scratch_buffer_append("/crtbegin_dynamic.o");
-	add_plain_arg(scratch_buffer_copy());
-
-	scratch_buffer_clear();
-	scratch_buffer_append(compiler.build.android.ndk_path);
-	scratch_buffer_append("/toolchains/llvm/prebuilt/");
-	scratch_buffer_append(ANDROID_HOST_TAG);
-	scratch_buffer_append("/sysroot/usr/lib/");
-	scratch_buffer_append(compiler.platform.target_triple);
-	scratch_buffer_append_char('/');
-	scratch_buffer_append_signed_int(compiler.build.android.api_version);
-	scratch_buffer_append("/crt_pad_segment.o");
-	add_plain_arg(scratch_buffer_copy());
-
-	scratch_buffer_clear();
-	scratch_buffer_append(compiler.build.android.ndk_path);
-	scratch_buffer_append("/toolchains/llvm/prebuilt/");
-	scratch_buffer_append(ANDROID_HOST_TAG);
-	scratch_buffer_append("/sysroot/usr/lib/");
-	scratch_buffer_append(compiler.platform.target_triple);
-	scratch_buffer_append_char('/');
-	scratch_buffer_append_signed_int(compiler.build.android.api_version);
-	scratch_buffer_append("/crtend_android.o");
-	add_plain_arg(scratch_buffer_copy());
-
+// Libraries and crtend go after every object and user library, as the clang driver orders
+// them: crtend ends .eh_frame.
+static void linker_finish_android(const char ***args_ref, bool is_dylib)
+{
+	if (!android_uses_ndk()) return;
+	if (compiler.platform.emulated_tls) add_plain_arg(android_find_builtins());
 	add_plain_arg("-ldl");
 	if (compiler.linking.link_math) add_plain_arg("-lm");
 	add_plain_arg("-lc");
+	add_plain_arg(android_sysroot_lib_path(is_dylib ? "crtend_so.o" : "crtend_android.o"));
 }
 
 static void linker_setup_bsd(const char ***args_ref, Linker linker_type, bool is_dylib)
@@ -753,7 +866,10 @@ static void linker_setup_bsd(const char ***args_ref, Linker linker_type, bool is
 		if (compiler.linking.link_math) linking_add_link(&compiler.linking, "m");
 		linking_add_link(&compiler.linking, "pthread");
 		linking_add_link(&compiler.linking, "execinfo");
+		if (compiler.build.bsd_sysroot) add_concat_quote_arg("--sysroot=", compiler.build.bsd_sysroot);
 		if (compiler.build.debug_info == DEBUG_INFO_FULL) add_plain_arg("-rdynamic");
+		// tcc's linker has no --gc-sections.
+		if (strip_unused() && compiler.build.type == TARGET_TYPE_EXECUTABLE && !cc_is_tcc(find_c_compiler())) add_plain_arg("-Wl,--gc-sections");
 		return;
 	}
 	if (compiler.build.bsd_sysroot)
@@ -770,10 +886,7 @@ static void linker_setup_bsd(const char ***args_ref, Linker linker_type, bool is
 		{
 			error_exit("Cross-compiling to a BSD target requires a BSD sysroot. Please specify it using --bsd-sysroot.");
 		}
-		else
-		{
-			error_exit("Failed to find BSD C runtime at link time in the specified --bsd-sysroot: %s", compiler.build.bsd_sysroot);
-		}
+		error_exit("Failed to find BSD C runtime at link time in the specified --bsd-sysroot: %s", compiler.build.bsd_sysroot);
 	}
 	if (strip_unused() && compiler.build.type == TARGET_TYPE_EXECUTABLE) add_plain_arg("--gc-sections");
 	bool is_openbsd = compiler.platform.os == OS_TYPE_OPENBSD;
@@ -881,12 +994,11 @@ static void add_linked_libs(const char ***args_ref, const char **libs, bool is_w
 	}
 }
 
-static void linker_setup_emscripten(const char ***args_ref, Linker linker_type, 
-                                    const char **files_to_link, unsigned file_count)
+static void linker_setup_emscripten(const char ***args_ref, Linker linker_type)
 {
 	if (linker_type == LINKER_CC)
 	{
-		if (compiler.build.testing)
+		if (compiler.build.build_test)
 		{
 			// minimal 3 linker flags to make the unit test pass
 			// `c3c compile-test -O1 --target emscripten -o test.js test/unit/ && node test.js`
@@ -895,7 +1007,7 @@ static void linker_setup_emscripten(const char ***args_ref, Linker linker_type,
 			add_plain_arg("-sALLOW_MEMORY_GROWTH");
 		}
 
-		if (compiler.build.benchmarking)
+		if (compiler.build.build_benchmark)
 		{
 			add_plain_arg("-sALLOW_MEMORY_GROWTH");
 		}
@@ -910,7 +1022,7 @@ static void linker_setup_emscripten(const char ***args_ref, Linker linker_type,
 	}
 }
 
-static bool linker_setup(const char ***args_ref, const char **files_to_link, unsigned file_count,
+static bool linker_setup(const char ***args_ref, const char **files_to_link, int file_count,
                          const char *output_file, Linker linker_type, Linking *linking)
 {
 	bool is_dylib = compiler.build.type == TARGET_TYPE_DYNAMIC_LIB;
@@ -940,7 +1052,15 @@ static bool linker_setup(const char ***args_ref, const char **files_to_link, uns
 				add_plain_arg("/DLL");
 				add_concat_quote_arg("/IMPLIB:", static_lib_name());
 			}
+			break;
 		case LINKER_CC:
+			if (is_dylib) add_plain_arg("-shared");
+			// clang links for the host unless told the target. Darwin passes its own -target.
+			if (compiler.build.arch_os_target != default_target && !os_is_apple(compiler.platform.os)
+				&& cc_is_clang(find_c_compiler()))
+			{
+				add_plain_arg(str_printf("--target=%s", compiler.platform.target_triple));
+			}
 			break;
 		default:
 			UNREACHABLE
@@ -954,15 +1074,15 @@ static bool linker_setup(const char ***args_ref, const char **files_to_link, uns
 		case OS_TYPE_WIN32:
 			linker_setup_windows(args_ref, linker_type, output_file);
 			break;
-		case OS_TYPE_MACOSX:
-			linker_setup_macos(args_ref, linker_type);
-			break;
 		case OS_TYPE_WATCHOS:
 		case OS_TYPE_IOS:
 		case OS_TYPE_TVOS:
+		case OS_TYPE_MACOSX:
+			linker_setup_darwin(args_ref, linker_type);
+			break;
 		case OS_TYPE_WASI:
 		case OS_TYPE_EMSCRIPTEN:
-			linker_setup_emscripten(args_ref, linker_type, files_to_link, file_count);
+			linker_setup_emscripten(args_ref, linker_type);
 			break;
 		case OS_TYPE_FREEBSD:
 		case OS_TYPE_OPENBSD:
@@ -985,7 +1105,7 @@ static bool linker_setup(const char ***args_ref, const char **files_to_link, uns
 			break;
 	}
 
-	for (unsigned i = 0; i < file_count; i++)
+	for (int i = 0; i < file_count; i++)
 	{
 		add_quote_arg(files_to_link[i]);
 	}
@@ -1006,6 +1126,7 @@ static bool linker_setup(const char ***args_ref, const char **files_to_link, uns
 		add_linked_libs(args_ref, target->linked_libs, use_win);
 	}
 	add_linked_libs(args_ref, linking->links, use_win);
+	linker_finish_android(args_ref, is_dylib);
 
 	// Link sanitizer runtime libraries
 	if (compiler.platform.os == OS_TYPE_MACOSX)
@@ -1063,7 +1184,7 @@ static void append_fpie_pic_options(RelocModel reloc, const char ***args_ref)
 	}
 }
 
-Linker linker_find_linker_type(void)
+static Linker linker_find_linker_type(void)
 {
 	if (arch_is_wasm(compiler.platform.arch)) return LINKER_WASM;
 	switch (compiler.platform.os)
@@ -1088,10 +1209,10 @@ Linker linker_find_linker_type(void)
 	UNREACHABLE
 }
 
-static int assemble_link_arguments(const char **arguments, unsigned len)
+static int assemble_link_arguments(const char **arguments, int len)
 {
 	int count = 0;
-	for (unsigned i = 0; i < len ; i++)
+	for (int i = 0; i < len ; i++)
 	{
 		const char *arg = arguments[i];
 		if (arg == quote_arg) continue;
@@ -1123,7 +1244,44 @@ static int assemble_link_arguments(const char **arguments, unsigned len)
 	return count;
 }
 
-static bool link_exe(const char *output_file, const char **files_to_link, unsigned file_count)
+#if !LLVM_AVAILABLE && PLATFORM_WINDOWS
+static const char *find_msvc_linker(void)
+{
+	WindowsSDK *sdk = windows_get_sdk();
+	if (sdk && sdk->cl_path)
+	{
+		char *dir = file_get_dir(sdk->cl_path);
+		char *link = file_append_path(dir, "link.exe");
+		if (file_exists(link)) return link;
+	}
+	return "link.exe";
+}
+#endif
+
+#if LLVM_AVAILABLE
+// Links with lld, which prints its own diagnostics.
+static bool lld_link(const char **args)
+{
+	// First, so that a user flag can override it.
+	if (use_ansi()) vec_insert_first(args, "--color-diagnostics");
+	int count = assemble_link_arguments(args, vec_size(args));
+	switch (compiler.platform.object_format)
+	{
+		case OBJ_FORMAT_COFF:
+			return llvm_link_coff(args, count);
+		case OBJ_FORMAT_ELF:
+			return llvm_link_elf(args, count);
+		case OBJ_FORMAT_MACHO:
+			return llvm_link_macho(args, count);
+		case OBJ_FORMAT_WASM:
+			return llvm_link_wasm(args, count);
+		default:
+			UNREACHABLE
+	}
+}
+#endif
+
+static bool link_exe(const char *output_file, const char **files_to_link, int file_count)
 {
 	INFO_LOG("Using linker directly.");
 	const char **args = NULL;
@@ -1135,24 +1293,14 @@ static bool link_exe(const char *output_file, const char **files_to_link, unsign
 
 	bool success;
 #if LLVM_AVAILABLE
-	int count = assemble_link_arguments(args, vec_size(args));
-	switch (compiler.platform.object_format)
-	{
-		case OBJ_FORMAT_COFF:
-			success = llvm_link_coff(args, count, &error);
-			break;
-		case OBJ_FORMAT_ELF:
-			success = llvm_link_elf(args, count, &error);
-			break;
-		case OBJ_FORMAT_MACHO:
-			success = llvm_link_macho(args, count, &error);
-			break;
-		case OBJ_FORMAT_WASM:
-			success = llvm_link_wasm(args, count, &error);
-			break;
-		default:
-			UNREACHABLE
-	}
+	success = lld_link(args);
+	if (!success) error = "the built-in linker (lld) failed";
+#elif PLATFORM_WINDOWS
+	vec_insert_first(args, find_msvc_linker());
+	const char *cmd = assemble_linker_command(args, true);
+	if (compiler.build.print_linking) puts(cmd);
+	success = (system(cmd) == 0);
+	if (!success) error = "link.exe failed";
 #else
 	success = false;
 	error = "linking (.exe) is not implemented for C3C compiled without LLVM";
@@ -1189,12 +1337,12 @@ static char *assemble_linker_command(const char **args, bool extra_quote)
 {
 	scratch_buffer_clear();
 	if (extra_quote) scratch_buffer_append_char('"');
-	unsigned count = vec_size(args);
-	for (unsigned i = 0; i < count; i++)
+	int count = vec_size(args);
+	for (int i = 0; i < count; i++)
 	{
 		if (i != 0) scratch_buffer_append_char(' ');
 		const char *arg = args[i];
-		ASSERT(arg != scratch_buffer.str && "Incorrectly passed a scratch buffer string as an argument.");
+		ASSERT(arg != scratch_buffer_ptr() && "Incorrectly passed a scratch buffer string as an argument.");
 		if (arg == quote_arg)
 		{
 			scratch_buffer_append_cmd_argument(args[++i]);
@@ -1226,7 +1374,7 @@ static char *assemble_linker_command(const char **args, bool extra_quote)
 }
 
 
-void platform_linker(const char *output_file, const char **files, unsigned file_count)
+void platform_linker(const char *output_file, const char **files, int file_count)
 {
 	const char **parts = NULL;
 	const char ***args_ref = &parts;
@@ -1260,7 +1408,7 @@ void platform_linker(const char *output_file, const char **files, unsigned file_
 	else
 	{
 		INFO_LOG("Using cc linker.");
-		vec_add(parts, compiler.build.cc ? compiler.build.cc : default_c_compiler());
+		vec_add(parts, find_c_compiler());
 	}
 
 	if (file_is_dir(output_file))
@@ -1271,7 +1419,7 @@ void platform_linker(const char *output_file, const char **files, unsigned file_
 	linker_setup(&parts, files, file_count, output_file, linker_type, &compiler.linking);
 	const char *output = assemble_linker_command(parts, PLATFORM_WINDOWS);
 	if (compiler.build.print_linking) puts(output);
-	if (system(output) != 0)
+	if (system(output) != 0) // NOLINT
 	{
 		error_exit("Failed to link executable '%s' using command '%s'.\n", output_file, output);
 	}
@@ -1283,7 +1431,7 @@ void platform_linker(const char *output_file, const char **files, unsigned file_
 		scratch_buffer_append_in_quote(output_file);
 		scratch_buffer_append("\"");
 		if (compiler.build.print_linking) puts(scratch_buffer_to_string());
-		if (system(scratch_buffer_to_string()) != 0)
+		if (system(scratch_buffer_to_string()) != 0) // NOLINT
 		{
 			OUTN("Failed to create .dSYM files, debugging will be impacted.");
 		}
@@ -1291,35 +1439,57 @@ void platform_linker(const char *output_file, const char **files, unsigned file_
 	OUTF("Program linked to executable '%s'.\n", output_file);
 }
 
-const char *cc_compiler(const char *cc, const char *file, const char *flags, const char **include_dirs, const char *output_subdir)
+const char *cc_compiler(const char *cc, const char *file, const char *out_name, const char *flags, const char **include_dirs, const char *output_subdir, char *cfile_out)
 {
-	const char *dir = compiler.build.object_file_dir;
-	if (!dir) dir = compiler.build.build_dir;
-	if (output_subdir) dir = dir ? file_append_path(dir, output_subdir) : output_subdir;
-	if (dir) dir_make(dir);
-	bool is_cl_exe = str_ends_with(cc, "cl.exe");
-	char *filename = NULL;
-	bool split_worked = file_namesplit(file, &filename, NULL);
-	if (!split_worked) error_exit("Cannot compile '%s'", file);
-	size_t len = strlen(filename);
-	// Remove .cpp or .c
-	if (len > 5 && memcmp(filename + len - 4, ".cpp", 4) == 0)
+	lock_acquire();
+
+	if (!out_name)
 	{
-		len -= 4;
-		filename[len] = 0;
+		const char *dir = compiler.build.object_file_dir;
+		if (!dir) dir = compiler.build.build_dir;
+		if (output_subdir) dir = dir ? file_append_path(dir, output_subdir) : output_subdir;
+		if (dir) dir_make(dir);
+		char *filename = cfile_out;
+		if (!cfile_out)
+		{
+			bool split_worked = file_namesplit(file, &filename, NULL);
+			if (!split_worked)
+			{
+				lock_release();
+				eprintf("Cannot compile '%s'\n", file);
+				return NULL;
+			}
+		}
+		size_t len = strlen(filename);
+		// Remove .cpp or .c
+		if (len > 5 && memcmp(filename + len - 4, ".cpp", 4) == 0)
+		{
+			len -= 4;
+			filename[len] = 0;
+		}
+		else if (len > 2 && memcmp(filename + len - 2, ".c", 2) == 0)
+		{
+			len -= 2;
+			filename[len] = 0;
+		}
+		out_name = dir
+			? str_printf("%s/%s%s", dir, filename, get_object_extension())
+			: str_printf("%s%s", filename, get_object_extension());
 	}
-	else if (len > 2 && memcmp(filename + len - 2, ".c", 2) == 0)
-	{
-		len -= 2;
-		filename[len] = 0;
-	}
-	const char *out_name = dir
-	                      ? str_printf("%s/%s%s", dir, filename, get_object_extension())
-	                      : str_printf("%s%s", filename, get_object_extension());
+	bool is_cl_exe = cc_is_msvc(cc);
+
 	const char **parts = NULL;
 	const char ***args_ref = &parts;
 	add_quote_arg(cc);
-
+	// cc cannot detect ios platform unless -target and -isysroot is supplied
+	if (compiler.platform.os == OS_TYPE_IOS)
+	{
+		add_plain_arg("-target");
+		add_plain_arg(compiler.platform.target_triple);
+		add_plain_arg("-isysroot");
+		add_plain_arg(compiler.build.ios.sysroot);
+	}
+		
 	if (is_cl_exe) add_plain_arg("/nologo");
 
 	FOREACH(const char *, include_dir, include_dirs)
@@ -1328,12 +1498,14 @@ const char *cc_compiler(const char *cc, const char *file, const char *flags, con
 	}
 
 	const bool pie_set =
-			flags != NULL &&
-			(strstr(flags, "-fno-PIE") || // This is a weird case, but probably don't set PIE if
-			 strstr(flags, "-fno-pie") || // it is being set in user defined cflags.
-			 strstr(flags, "-fpie") ||
-			 strstr(flags, "-fPIE")); // strcasestr is apparently nonstandard >:(
-	if (!pie_set && !is_cl_exe)
+		flags != NULL &&
+		(strstr(flags, "-fno-PIE") || // This is a weird case, but probably don't set PIE if
+		 strstr(flags, "-fno-pie") || // it is being set in user defined cflags.
+		 strstr(flags, "-fpie") ||
+		 strstr(flags, "-fPIE")); // strcasestr is apparently nonstandard >:(
+
+	// Windows has no PIC/PIE compile mode, clang rejects -fPIE/-fPIC for *-windows-msvc.
+	if (!pie_set && compiler.platform.os != OS_TYPE_WIN32)
 	{
 		append_fpie_pic_options(compiler.platform.reloc_model, &parts);
 	}
@@ -1355,7 +1527,7 @@ const char *cc_compiler(const char *cc, const char *file, const char *flags, con
 	if (is_cl_exe)
 	{
 		WindowsSDK *sdk = windows_get_sdk();
-		if (sdk && sdk->cl_include_env)
+		if (sdk && sdk->cl_include_env && !getenv("INCLUDE"))
 		{
 			_putenv_s("INCLUDE", sdk->cl_include_env);
 		}
@@ -1363,16 +1535,34 @@ const char *cc_compiler(const char *cc, const char *file, const char *flags, con
 #endif
 
 	const char *output = assemble_linker_command(parts, PLATFORM_WINDOWS);
-	DEBUG_LOG("Compiling c sources using '%s'", output);
-	if (system(output) != 0)
+
+	char *cmd = strdup(output);
+	lock_release();
+
+	if (compiler.build.print_linking)
 	{
-		error_exit("Failed to compile c sources using command '%s'.\n", output);
+		puts(cmd);
 	}
+	DEBUG_LOG("Compiling c sources using '%s'", cmd);
+	if (system(cmd) != 0) // NOLINT
+	{
+		fprintf(stderr, "Failed to compile c sources using command '%s'.\n", cmd);
+		out_name = NULL;
+	}
+	free(cmd);
 	return out_name;
 }
 
-bool dynamic_lib_linker(const char *output_file, const char **files, unsigned file_count)
+bool dynamic_lib_linker(const char *output_file, const char **files, int file_count)
 {
+#if !LLVM_AVAILABLE
+#if PLATFORM_WINDOWS
+	return link_exe(output_file, files, file_count);
+#else
+	platform_linker(output_file, files, file_count);
+	return true;
+#endif
+#else
 	INFO_LOG("Using linker directly.");
 	const char **args = NULL;
 	if (compiler.build.linker_type == LINKER_TYPE_CUSTOM) vec_add(args, compiler.build.custom_linker_path);
@@ -1384,46 +1574,43 @@ bool dynamic_lib_linker(const char *output_file, const char **files, unsigned fi
 		const char *command = assemble_linker_command(args, PLATFORM_WINDOWS);
 		if (compiler.build.print_linking) puts(command);
 		DEBUG_LOG("Linker arguments: %s to %d", command, compiler.platform.object_format);
-		if (system(command) != 0)
+		if (system(command) != 0) // NOLINT
 		{
 			error_exit("Failed to create a dynamic library using command '%s'.", command);
 		}
 		return true;
 	}
-	bool success;
-	const char *error = NULL;
-#if LLVM_AVAILABLE
-	int count = assemble_link_arguments(args, vec_size(args));
-	switch (compiler.platform.object_format)
+	if (!lld_link(args))
 	{
-		case OBJ_FORMAT_COFF:
-			success = llvm_link_coff(args, count, &error);
-			break;
-		case OBJ_FORMAT_ELF:
-			success = llvm_link_elf(args, count, &error);
-			break;
-		case OBJ_FORMAT_MACHO:
-			success = llvm_link_macho(args, count, &error);
-			break;
-		case OBJ_FORMAT_WASM:
-			success = llvm_link_wasm(args, count, &error);
-			break;
-		default:
-			UNREACHABLE
-	}
-#else
-	success = false;
-	error = "linking not implemented for c3c compiled without llvm";
-#endif
-	if (!success)
-	{
-		error_exit("Failed to create a dynamic library: %s", error);
+		error_exit("Failed to create a dynamic library: the built-in linker (lld) failed.");
 	}
 	INFO_LOG("Linking complete.");
 	return true;
+#endif
 }
 
-bool static_lib_linker(const char *output_file, const char **files, unsigned file_count)
+#if !LLVM_AVAILABLE
+static const char *find_archiver(void)
+{
+	const char *ar = getenv("C3C_AR");
+	if (ar && *ar) return ar;
+	ar = getenv("AR");
+	if (ar && *ar) return ar;
+#if PLATFORM_WINDOWS
+	WindowsSDK *sdk = windows_get_sdk();
+	if (sdk && sdk->vs_library_path)
+	{
+		char *lib = file_append_path(sdk->vs_library_path, "lib.exe");
+		if (file_exists(lib)) return lib;
+	}
+	return "lib.exe";
+#else
+	return "ar";
+#endif
+}
+#endif
+
+bool static_lib_linker(const char *output_file, const char **files, int file_count)
 {
 #if LLVM_AVAILABLE
 	ArFormat format;
@@ -1447,11 +1634,23 @@ bool static_lib_linker(const char *output_file, const char **files, unsigned fil
 	}
 	return llvm_ar(output_file, files, file_count, format);
 #else
-	return false;
+	const char *ar = find_archiver();
+	file_delete_file(output_file);
+	const char **parts = NULL;
+	const char ***args_ref = &parts;
+	add_quote_arg(ar);
+	bool is_lib_exe = str_ends_with(ar, "lib.exe") || str_ends_with(ar, "lib");
+	add_plain_arg(is_lib_exe ? "/NOLOGO" : "rcs");
+	if (is_lib_exe) add_concat_quote_arg("/OUT:", output_file);
+	else add_quote_arg(output_file);
+	for (int i = 0; i < file_count; i++) add_quote_arg(files[i]);
+	const char *cmd = assemble_linker_command(parts, PLATFORM_WINDOWS);
+	if (compiler.build.print_linking) puts(cmd);
+	return system(cmd) == 0;
 #endif
 }
 
-bool linker(const char *output_file, const char **files, unsigned file_count)
+bool linker(const char *output_file, const char **files, int file_count)
 {
 	return link_exe(output_file, files, file_count);
 }

@@ -5,7 +5,7 @@ import std::io, std::collections::object;
 // Pass ini::GLOBAL as the section argument to get/set for those keys.
 const String GLOBAL = "";
 
-faultdef INVALID_SECTION, INVALID_KEY, DUPLICATE_KEY;
+excuse { INVALID_SECTION, INVALID_KEY, DUPLICATE_KEY }
 
 enum DuplicateKeyBehavior
 {
@@ -55,8 +55,9 @@ fn Object*? load(Allocator allocator, InStream stream, char delimiter = '=', boo
 
 	// Split on "\n"; trim() on each line also strips \r for Windows \r\n files.
 	int current_line;
-	while (String line @noinit, !@try_catch(line, io::treadline(stream), io::EOF)!)
+	while (String? line = io::treadline(stream), @catch(line) != io::EOF)
 	{
+		if (catch e = line) return e~;
 		if (error_line) *error_line = ++current_line;
 		String s = line.trim();
 		if (!s.len) continue;
@@ -217,7 +218,7 @@ fn Object*? tparse(String string, char delimiter = '=', bool trim_values = true,
  Expects obj to be a map of section-name -> Object map of key -> string Object,
  as produced by parse().  Section order is not guaranteed.
  @param [&inout] allocator     : "The allocator to use for allocating the resulting string"
- @param obj                    : "An Object map of section-name → Object map of key → String Object"
+ @param [&in] obj              : "An Object map of section-name → Object map of key → String Object"
  @param delimiter              : "Key/value separator: '=' or ':' (default: '=')"
  @param pad_delimiter          : "Surround delimiter with spaces when encoding: 'k = v' vs 'k=v' (default: true)"
 
@@ -237,7 +238,7 @@ fn String encode(Allocator allocator, Object* obj, char delimiter = '=', bool pa
  Expects obj to be a map of section-name -> Object map of key -> string Object,
  as produced by parse().  Section order is not guaranteed.
  @param stream                 : "The stream to write to"
- @param obj                    : "An Object map of section-name → Object map of key → String Object"
+ @param [&in] obj              : "An Object map of section-name → Object map of key → String Object"
  @param delimiter              : "Key/value separator: '=' or ':' (default: '=')"
  @param pad_delimiter          : "Surround delimiter with spaces when encoding: 'k = v' vs 'k=v' (default: true)"
 
@@ -284,7 +285,7 @@ fn long? save(OutStream stream, Object* obj, char delimiter = '=', bool pad_deli
 
  This function returns a temporary string.
 
- @param obj                    : "An Object map of section-name → Object map of key → String Object"
+ @param [&in] obj              : "An Object map of section-name → Object map of key → String Object"
  @param delimiter              : "Key/value separator: '=' or ':' (default: '=')"
  @param pad_delimiter          : "Surround delimiter with spaces when encoding: 'k = v' vs 'k=v' (default: true)"
 

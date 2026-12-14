@@ -2,18 +2,18 @@
 // Use of this source code is governed by the GNU LGPLv3.0 license
 // a copy of which can be found in the LICENSE file.
 
-#include <compiler_tests/benchmark.h>
 #include "sema_internal.h"
+#include "compiler_tests/benchmark.h"
 
 char swizzle[256] = { ['x'] = 0x01, ['y'] = 0x02, ['z'] = 0x03, ['w'] = 0x04,
 					  ['r'] = 0x11, ['g'] = 0x12, ['b'] = 0x13, ['a'] = 0x14 };
 
 void context_change_scope_with_flags(SemaContext *context, ScopeFlags flags, SourceLocId loc)
 {
-	unsigned depth = context->active_scope.depth + 1;
+	int depth = context->active_scope.depth + 1;
 	if (depth > MAX_SCOPE_DEPTH)
 	{
-		sema_error_at(context, loc, "Resolution failed due to too deeply nested scopes (%u).", depth);
+		sema_error_at(context, loc, "Resolution failed due to too deeply nested scopes (%d).", depth);
 		exit_compiler(COMPILER_SUCCESS_EXIT);
 	}
 
@@ -21,7 +21,7 @@ void context_change_scope_with_flags(SemaContext *context, ScopeFlags flags, Sou
 	bool scope_is_poisoned = context->active_scope.is_poisoned;
 	Ast *previous_defer = context->active_scope.in_defer;
 	AstId parent_defer = context->active_scope.defer_last;
-	unsigned last_local = context->active_scope.current_local;
+	int last_local = context->active_scope.current_local;
 	// Defer and expression blocks introduce their own return/break/continue
 	// otherwise just merge with the old flags.
 	if (flags & SCOPE_MACRO)
@@ -34,7 +34,7 @@ void context_change_scope_with_flags(SemaContext *context, ScopeFlags flags, Sou
 	flags = context->active_scope.flags | flags;
 	if (is_macro) flags &= ~(SCOPE_ENSURE | SCOPE_ENSURE_MACRO);
 
-	unsigned label_start = new_label_scope ? last_local : context->active_scope.label_start;
+	int label_start = new_label_scope ? last_local : context->active_scope.label_start;
 	DynamicScope new_scope = {
 		.allow_dead_code = false,
 		.is_dead = scope_is_dead,
@@ -175,6 +175,9 @@ void sema_analyze_stage(Module *module, AnalysisStage stage)
 			case ANALYSIS_MODULE_HIERARCHY:
 				sema_analyse_pass_module_hierarchy(module);
 				break;
+			case ANALYSIS_REMOVE_FEATURE_CONDITIONALS:
+				sema_analyse_pass_remove_feat_conditionals(module);
+				break;
 			case ANALYSIS_IMPORTS:
 				sema_analysis_pass_process_imports(module);
 				break;
@@ -184,22 +187,24 @@ void sema_analyze_stage(Module *module, AnalysisStage stage)
 			case ANALYSIS_INCLUDES:
 				sema_analysis_pass_process_includes(module);
 				break;
-			case ANALYSIS_REGISTER_CONDITIONAL_UNITS:
-				sema_analysis_pass_register_conditional_units(module);
-				break;
 			case ANALYSIS_REGISTER_CONDITIONAL_DECLARATIONS:
-				sema_analysis_pass_register_conditional_declarations(module);
+				sema_analysis_pass_register_conditional_units_and_decls(module);
 				break;
 			case ANALYSIS_METHODS_REGISTER:
-				sema_analysis_pass_process_methods(module, false);
+				sema_analysis_pass_process_methods(module);
 				break;
-			case ANALYSIS_METHODS_REGISTER_GENERIC:
-				sema_analysis_pass_process_methods(module, true);
+			case ANALYSIS_METHODS_REGISTER_GENERIC_SPECIALIZATION:
+				if (!vec_size(compiler.context.unregistered_method_specializations)) break;
+				sema_analysis_pass_process_method_specialization();
 				break;
 			case ANALYSIS_POST_REGISTER:
 				break;
 			case ANALYSIS_DECLS:
 				sema_analysis_pass_decls(module);
+				break;
+			case ANALYSIS_DECLS_CHECK_GENERICS:
+				if (!vec_size(compiler.context.unregistered_generic_decls)) break;
+				sema_analysis_pass_process_late_generics();
 				break;
 			case ANALYSIS_CT_ECHO:
 				sema_analysis_pass_ct_echo(module);
@@ -252,7 +257,7 @@ static void register_generic_decls(CompilationUnit *unit, Decl **decls)
 			case DECL_ALIAS:
 			case DECL_ATTRIBUTE:
 			case DECL_BITSTRUCT:
-			case DECL_CONSTDEF:
+			case DECL_CONSTSET:
 			case DECL_TYPEDEF:
 			case DECL_ENUM:
 			case DECL_INTERFACE:
@@ -269,7 +274,7 @@ static void register_generic_decls(CompilationUnit *unit, Decl **decls)
 		Decl *old;
 		if (decl->visibility < VISIBLE_LOCAL)
 		{
-			if ((old = htable_set(&unit->module->symbols, (void *)decl->name, decl)))
+			if ((old = htable_set(&unit->module->symbols, (void *)decl->name, decl))) // NOLINT
 			{
 				if (old->generic_id != decl->generic_id)
 				{
@@ -280,7 +285,7 @@ static void register_generic_decls(CompilationUnit *unit, Decl **decls)
 				}
 			}
 		}
-		if ((old = htable_set(&unit->local_symbols, (void *)decl->name, decl)))
+		if ((old = htable_set(&unit->local_symbols, (void *)decl->name, decl))) // NOLINT
 		{
 			if (old->generic_id != decl->generic_id)
 			{
@@ -302,8 +307,19 @@ static void analyze_generics(Module *module)
 {
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
+		bool remove = false;
+		if (unit->feat_attributes && sema_retain_conditional_feat(unit->feat_attributes) != BOOL_TRUE)
+		{
+			remove = true;
+		}
+
 		FOREACH(Decl *, section, unit->generic_decls)
 		{
+			if (remove)
+			{
+				section->generic_decl.decls = NULL;
+				section->generic_decl.conditional_decls = NULL;
+			}
 			register_generic_decls(unit, section->generic_decl.decls);
 			register_generic_decls(unit, section->generic_decl.conditional_decls);
 		}
@@ -333,71 +349,112 @@ static bool setup_main_runner(Decl *run_function)
 	main->no_strip = true;
 	return true;
 }
-static void assign_panicfn(void)
+static Decl *find_panic_decl(const char *name)
 {
-	if (compiler.build.feature.panic_level == PANIC_OFF || (!compiler.build.panicfn && no_stdlib()))
-	{
-		compiler.context.panic_var = NULL;
-		compiler.context.panicf = NULL;
-		return;
-	}
-
-	const char *panicfn = compiler.build.panicfn ? compiler.build.panicfn : "std::core::builtin::panic";
 	Path *path;
 	const char *ident;
-	if (sema_splitpathref(panicfn, strlen(panicfn), &path, &ident) != TOKEN_IDENT || path == NULL || !ident)
+	if (sema_splitpathref(name, strlen(name), &path, &ident) != TOKEN_IDENT)
 	{
-		error_exit("'%s' is not a valid panic function.", panicfn);
+		error_exit("'%s' does not seem to be the name of a valid panic function.", name);
+	}
+	if (!ident)
+	{
+		error_exit("The name of the panic function, '%s' does not match any identifier found.", name);
+	}
+	if (!path)
+	{
+		error_exit("The name of the panic function '%s' seems to missing the full path, something like 'foo::bar::panic' was expected.", name);
 	}
 	Decl *decl = sema_find_decl_in_modules(compiler.context.module_list, path, ident);
 	if (!decl)
 	{
-		error_exit("Panic function pointer '%s::%s' could not be found.", path->module, ident);
+		error_exit("Panic function '%s' could not be found.", name);
 	}
-	Type *panic_fn_type = decl->type->canonical;
-	if (decl->decl_kind != DECL_VAR || !type_is_func_ptr(panic_fn_type))
-	{
-		error_exit("'%s::%s' is not a function pointer.", path->module, ident);
-	}
-	if (!type_func_match(panic_fn_type, type_void, 4, type_string, type_string, type_string, type_int))
-	{
-		error_exit("Expected panic function to have the signature fn void(String, String, String, int).");
-	}
-	compiler.context.panic_var = decl;
-	decl->no_strip = true;
+	return decl;
+}
 
-	if (no_stdlib()) return;
-
-	const char *panicf = "std::core::builtin::panicf";
-	if (sema_splitpathref(panicf, strlen(panicf), &path, &ident) != TOKEN_IDENT || path == NULL || !ident)
+static void check_panic_signature(Type *type)
+{
+	if (!type_func_match(type, type_void, 6, type_string, type_string, type_string, type_int, type_string, type_get_slice(type_any)))
 	{
-		error_exit("'%s' is not a valid panicf function.", panicf);
+		error_exit("Expected panic function to have the signature fn void(String, String, String, int, String, any[]).");
 	}
-	Decl *panicf_decl = sema_find_decl_in_modules(compiler.context.module_list, path, ident);
-	if (!panicf_decl)
+}
+
+Decl *sema_panic_fn(SemaContext *context)
+{
+	if (compiler.context.panic_fn) return compiler.context.panic_fn;
+	const char *name = compiler.build.panicfn;
+	if (!name)
 	{
-		compiler.context.panicf = NULL;
+		if (no_stdlib()) return NULL;
+		name = "std::core::builtin::default_panic";
+	}
+	Decl *decl = find_panic_decl(name);
+	if (decl->decl_kind != DECL_FUNC)
+	{
+		error_exit("'%s' is not a function.", name);
+	}
+	if (!sema_analyse_decl(context, decl)) return NULL;
+	check_panic_signature(type_get_func_ptr(decl->type));
+	return compiler.context.panic_fn = decl;
+}
+
+static bool is_panic_function_name(const char *name)
+{
+	for (PanicFunction id = 0; id < PANIC_FN_COUNT; id++)
+	{
+		if (str_eq(name, panic_fn_desc[id].name)) return true;
+	}
+	return false;
+}
+
+static void check_panic_module_names(SemaContext *context, Decl **decls)
+{
+	FOREACH(Decl *, decl, decls)
+	{
+		if (decl->visibility == VISIBLE_LOCAL || !is_panic_function_name(decl->name)) continue;
+		SEMA_ERROR(decl, "'%s' is reserved in this module, it is the name of a generated panic function.", decl->name);
+	}
+}
+
+static void check_panic_module(void)
+{
+	FOREACH(Module *, module, compiler.context.module_list)
+	{
+		if (!str_eq(module->name->module, PANIC_MODULE_NAME)) continue;
+		FOREACH(CompilationUnit *, unit, module->units)
+		{
+			SemaContext context;
+			sema_context_init(&context, unit);
+			check_panic_module_names(&context, unit->functions);
+			check_panic_module_names(&context, unit->vars);
+			sema_context_destroy(&context);
+		}
+	}
+}
+
+static void assign_panicfn(void)
+{
+	compiler.context.panic_var = NULL;
+	if (no_panic()) return;
+	if (no_stdlib())
+	{
+		compiler.context.panic_var = sema_panic_fn(NULL);
 		return;
 	}
-
-	panicf_decl->no_strip = true;
-
-	Type *panicf_fn_type = panicf_decl->type->canonical;
-	if (panicf_decl->decl_kind != DECL_FUNC)
+	Decl *decl = find_panic_decl("std::core::builtin::panic");
+	if (decl->decl_kind != DECL_VAR || !type_is_func_ptr(decl->type->canonical))
 	{
-		error_exit("'%s' is not a function function.", panicf);
+		error_exit("'std::core::builtin::panic' is not a function pointer.");
 	}
-	if (!type_func_match(type_get_func_ptr(panicf_fn_type), type_void, 5, type_string, type_string, type_string, type_int,
-	                     type_get_slice(type_any)))
-	{
-		error_exit("Expected panic function to have the signature fn void(String, String, String, uint, ...).");
-	}
-	compiler.context.panicf = panicf_decl;
+	check_panic_signature(decl->type->canonical);
+	compiler.context.panic_var = decl;
 }
 
 static void assign_testfn(void)
 {
-	if (!compiler.build.testing) return;
+	if (!compiler.build.build_test) return;
 	if (!compiler.build.testfn && no_stdlib())
 	{
 		error_exit("No test function could be found.");
@@ -433,7 +490,7 @@ static void assign_testfn(void)
 
 static void assign_benchfn(void)
 {
-	if (!compiler.build.benchmarking) return;
+	if (!compiler.build.build_benchmark) return;
 	if (!compiler.build.benchfn && no_stdlib())
 	{
 		return;
@@ -514,16 +571,36 @@ RESOLVE_LAMBDA:;
 		}
 	}
 	if (found_lambda) goto RESOLVE_LAMBDA;
+	check_panic_module();
 	halt_on_error();
 
 	assign_panicfn();
 	assign_testfn();
 	assign_benchfn();
 
-	if (strip_unused())
+	FOREACH(Module *, module, compiler.context.module_list)
 	{
-		sema_trace_liveness();
+		int unclaimed = 0;
+		FOREACH(CompilationUnit *, unit, module->units)
+		{
+			FOREACH(Decl *, var, unit->generated_globals)
+			{
+				if (!var->name)
+				{
+					scratch_buffer_clear();
+					scratch_buffer_append_module(module, false);
+					scratch_buffer_printf(".$taddr%d", unclaimed++);
+					var->name = var->extname = scratch_buffer_copy();
+				}
+				vec_add(unit->vars, var);
+			}
+		}
 	}
+	sema_trace_liveness();
+	BenchTime analysis_start = benchstart();
+	if (compiler.build.static_analysis != STATIC_ANALYSIS_OFF) sema_static_analysis();
+	compiler.stats.static_analysis_time = benchmark(analysis_start);
+	halt_on_error();
 }
 
 void sema_context_init(SemaContext *context, CompilationUnit *unit)
@@ -533,12 +610,12 @@ void sema_context_init(SemaContext *context, CompilationUnit *unit)
 							   .locals = global_context_acquire_locals_list() };
 }
 
-void sema_context_pop_ct_stack(SemaContext *context, unsigned old_state)
+void sema_context_pop_ct_stack(SemaContext *context, int old_state)
 {
 	vec_resize(context->ct_locals, old_state);
 }
 
-unsigned sema_context_push_ct_stack(SemaContext *context)
+int sema_context_push_ct_stack(SemaContext *context)
 {
 	return vec_size(context->ct_locals);
 }
@@ -583,19 +660,40 @@ SemaContext *context_transform_for_eval(SemaContext *context, SemaContext *temp_
 	return temp_context;
 }
 
+static bool loc_inside_loc(SourceLoc *inner, SourceLoc *outer)
+{
+	if (!inner || !outer) return false;
+	if (inner->offset < outer->offset) return false;
+	if (inner->offset + inner->length > outer->offset + outer->length) return false;
+	return true;
+}
+
 void sema_print_inline(SemaContext *context, SourceLocId original)
 {
 	if (!context) return;
 	InliningSpan *inlined_at = context->inlined_at;
 	SourceLocId last_span = 0;
+	SourceLoc *original_loc = sourcelocptrzero(original);
+	Decl *instance = context->generic_instance;
+	bool instance_in_span = false;
 	while (inlined_at)
 	{
+		// A span for this instance already points at where it is instantiated.
+		if (instance && inlined_at->instance == instance) instance_in_span = true;
 		if (inlined_at->loc != original && inlined_at->loc != last_span)
 		{
-			sema_note_prev_at(inlined_at->loc, "Inlined from here.");
-			last_span = inlined_at->loc;
+			SourceLoc *inlined_loc = sourcelocptrzero(inlined_at->loc);
+			if (!loc_inside_loc(original_loc, inlined_loc))
+			{
+				sema_note_prev_at(inlined_at->loc, inlined_at->instance ? "Instantiated here." : "Inlined from here.");
+				last_span = inlined_at->loc;
+			}
 		}
 		inlined_at = inlined_at->prev;
+	}
+	if (instance && !instance_in_span && instance->loc != original)
+	{
+		sema_note_prev_at(instance->loc, "Instantiated here.");
 	}
 	InliningSpan span = context->compilation_unit->module->inlined_at;
 	if (!span.loc) return;

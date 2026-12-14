@@ -74,7 +74,7 @@ typedef enum
 	MINGW
 } ObjFormat;
 
-static bool llvm_link(ObjFormat format, const char **args, int arg_count, const char** error_string)
+static bool llvm_link(ObjFormat format, const char **args, int arg_count)
 {
 	std::vector<const char*> arg_vector = std::vector<const char *>();
 	switch (format)
@@ -96,8 +96,6 @@ static bool llvm_link(ObjFormat format, const char **args, int arg_count, const 
 			break;
 	}
 	for (int i = 0; i < arg_count; i++) arg_vector.push_back(strdup(args[i]));
-	std::string output_string {};
-	std::string output_err_string {};
 
 	llvm::raw_ostream &output = llvm::outs();
 	llvm::raw_ostream &output_err = llvm::errs();
@@ -131,18 +129,19 @@ static bool llvm_link(ObjFormat format, const char **args, int arg_count, const 
 	{
 		lld::CommonLinkerContext::destroy();
 	}
-	//*error_string = strdup(output_err_string.c_str());
 	return success;
 }
 
 extern "C" {
 
-
-
-bool llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm, LLVMPasses *passes) // NOLINT
+void llvm_setup(void)
 {
 	const char *fake_args[] = {"dummy", "--enable-matrix"};
 	llvm::cl::ParseCommandLineOptions(2, fake_args);
+}
+
+bool llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm, LLVMPasses *passes) // NOLINT
+{
 
 	llvm::TargetMachine *Machine = (llvm::TargetMachine *)(tm);
 	llvm::Module *Mod = llvm::unwrap(m);
@@ -324,6 +323,18 @@ bool llvm_ar(const char *out_name, const char **args, size_t count, int ArFormat
 
 int llvm_version_major = LLVM_VERSION_MAJOR;
 
+void LLVMSetTargetMachineEmitFunctionSections(LLVMTargetMachineRef ref, bool emit_function_sections)
+{
+	auto machine = (llvm::TargetMachine*)ref;
+	machine->Options.FunctionSections = emit_function_sections;
+}
+
+void LLVMSetTargetMachineEmitDataSections(LLVMTargetMachineRef ref, bool emit_data_sections)
+{
+	auto machine = (llvm::TargetMachine*)ref;
+	machine->Options.DataSections = emit_data_sections;
+}
+
 void LLVMSetTargetMachineUseInitArray(LLVMTargetMachineRef ref, bool use_init_array)
 {
 	auto machine = (llvm::TargetMachine*)ref;
@@ -347,6 +358,11 @@ void LLVMSetNoSanitizeAddress(LLVMValueRef Global)
 	global->setSanitizerMetadata(data);
 }
 
+unsigned LLVMGetModuleInstructionCount(LLVMModuleRef module)
+{
+	llvm::Module *mod = llvm::unwrap(module);
+	return mod->getInstructionCount();
+}
 unsigned LLVMGetFunctionInstructionCount(LLVMValueRef function)
 {
 	auto func = llvm::unwrap<llvm::Function>(function);
@@ -385,6 +401,12 @@ LLVMValueRef LLVMConstBswap(LLVMValueRef ConstantVal)
 	return llvm::wrap(llvm::Constant::getIntegerValue(Val->getType(), i.byteSwap()));
 }
 
+bool LLVMDIIsTemporary(LLVMMetadataRef value)
+{
+	auto *Node = llvm::dyn_cast_or_null<llvm::MDNode>(llvm::unwrap(value));
+	return Node && Node->isTemporary();
+}
+
 void LLVMMemCpySetVolatile(LLVMValueRef memcpy, LLVMValueRef val)
 {
 	llvm::MemCpyInst *inst = llvm::dyn_cast_or_null<llvm::MemCpyInst>(llvm::unwrap(memcpy));
@@ -392,29 +414,29 @@ void LLVMMemCpySetVolatile(LLVMValueRef memcpy, LLVMValueRef val)
 	inst->setVolatile(llvm::unwrap<llvm::Constant>(val));
 }
 
-bool llvm_link_elf(const char **args, int arg_count, const char** error_string)
+bool llvm_link_elf(const char **args, int arg_count)
 {
-	return llvm_link(ELF, args, arg_count, error_string);
+	return llvm_link(ELF, args, arg_count);
 }
 
-bool llvm_link_macho(const char **args, int arg_count, const char** error_string)
+bool llvm_link_macho(const char **args, int arg_count)
 {
-	return llvm_link(MACHO, args, arg_count, error_string);
+	return llvm_link(MACHO, args, arg_count);
 }
 
-bool llvm_link_coff(const char **args, int arg_count, const char** error_string)
+bool llvm_link_coff(const char **args, int arg_count)
 {
-	return llvm_link(COFF, args, arg_count, error_string);
+	return llvm_link(COFF, args, arg_count);
 }
 
-bool llvm_link_wasm(const char **args, int arg_count, const char** error_string)
+bool llvm_link_wasm(const char **args, int arg_count)
 {
-	return llvm_link(WASM, args, arg_count, error_string);
+	return llvm_link(WASM, args, arg_count);
 }
 
-bool llvm_link_mingw(const char **args, int arg_count, const char** error_string)
+bool llvm_link_mingw(const char **args, int arg_count)
 {
-	return llvm_link(MINGW, args, arg_count, error_string);
+	return llvm_link(MINGW, args, arg_count);
 }
 
 

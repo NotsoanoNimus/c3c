@@ -61,7 +61,7 @@ INLINE const char *decl_get_extname(Decl *decl)
 		scratch_buffer_set_extern_decl_name(decl, true);
 		decl->extname = scratch_buffer_copy();
 	}
-	return decl->extname;
+	return decl->extname[0] == '\x01' ? decl->extname + 1 : decl->extname;
 }
 
 static bool type_is_func_pointer(Type *type)
@@ -146,9 +146,6 @@ static void header_print_type(HeaderContext *c, Type *type)
 		case TYPE_F64:
 			PRINTF("double");
 			return;
-		case TYPE_F128:
-			PRINTF("__float128");
-			return;
 		case TYPE_TYPEID:
 			PRINTF("c3typeid_t");
 			return;
@@ -165,7 +162,7 @@ static void header_print_type(HeaderContext *c, Type *type)
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 			PRINTF("%s", decl_get_extname(type->decl));
 			return;
 		case TYPE_BITSTRUCT:
@@ -235,6 +232,21 @@ static void header_print_type(HeaderContext *c, Type *type)
 	}
 }
 
+static void header_print_param(HeaderContext *c, Decl *param)
+{
+	Type *flat = type_flatten(param->type);
+	if (flat->type_kind != TYPE_SLICE)
+	{
+		header_print_type(c, param->type);
+		if (param->name) PRINTF(" %s", param->name);
+		return;
+	}
+	header_print_type(c, type_get_ptr(flat->array.base));
+	if (param->name) PRINTF(" %s_ptr", param->name);
+	PRINTF(", size_t");
+	if (param->name) PRINTF(" %s_len", param->name);
+}
+
 static void header_gen_function_ptr(HeaderContext *c, Type *type)
 {
 	TypeFunction *fun = &type_flatten(type)->pointer->function;
@@ -269,8 +281,7 @@ static void header_gen_function_ptr(HeaderContext *c, Type *type)
 	FOREACH_IDX(i, Decl *, param, sig->params)
 	{
 		if (i || extra_ret) PRINTF(", ");
-		header_print_type(c, param->type);
-		if (param->name) PRINTF(" %s", param->name);
+		header_print_param(c, param);
 	}
 	PRINTF(");\n");
 }
@@ -323,8 +334,7 @@ static void header_gen_function(HeaderContext *c, Decl *decl, bool print_fn, boo
 		if (print_fn)
 		{
 			if (i || extra_ret) PRINTF(", ");
-			header_print_type(c, param->type);
-			if (param->name) PRINTF(" %s", param->name);
+			header_print_param(c, param);
 		}
 		else
 		{
@@ -511,9 +521,12 @@ RETRY:
 		case ALL_INTS:
 		case TYPE_ANYFAULT:
 		case TYPE_TYPEID:
-		case TYPE_SLICE:
 		case TYPE_ANY:
 		case TYPE_INTERFACE:
+			return;
+		case TYPE_SLICE:
+			if (htable_get(c->gen_decl, type->array.base)) return;
+			header_gen_maybe_generate_type(c, type->array.base, true);
 			return;
 		case TYPE_TYPEDEF:
 		{
@@ -556,7 +569,7 @@ RETRY:
 		case TYPE_ENUM:
 			header_gen_enum(c, 0, type->decl);
 			return;
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 			// TODO;
 			type = type_flatten(type);
 			goto RETRY;
@@ -648,7 +661,7 @@ static void header_gen_global_var(HeaderContext *c, Decl *decl, bool fn_globals,
 				return;
 			case CONST_STRING:
 				putc('\"', c->file);
-				for (unsigned i = 0; i < init->const_expr.bytes.len; i++)
+				for (int i = 0; i < init->const_expr.bytes.len; i++)
 				{
 					char ch = init->const_expr.bytes.ptr[i];
 					if (ch >= ' ' && ch <= 127 && ch != '"')
@@ -687,10 +700,10 @@ static void header_gen_global_var(HeaderContext *c, Decl *decl, bool fn_globals,
 	PRINTF(" %s;\n", decl_get_extname(decl));
 }
 
-static void header_gen_global_decls(HeaderContext *c, Module **modules, unsigned module_count, bool fn_globals)
+static void header_gen_global_decls(HeaderContext *c, Module **modules, int module_count, bool fn_globals)
 {
 	bool constants_found = false;
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 		// Produce all constants.
@@ -705,7 +718,7 @@ static void header_gen_global_decls(HeaderContext *c, Module **modules, unsigned
 	}
 
 	bool globals_found = false;
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 
@@ -721,7 +734,7 @@ static void header_gen_global_decls(HeaderContext *c, Module **modules, unsigned
 	}
 
 	bool functions_found = false;
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 
@@ -736,7 +749,7 @@ static void header_gen_global_decls(HeaderContext *c, Module **modules, unsigned
 	}
 
 	bool methods_found = false;
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		// Ignore stdlib modules
 		Module *module = modules[i];
@@ -756,7 +769,7 @@ static void header_gen_global_decls(HeaderContext *c, Module **modules, unsigned
 }
 static void process_queue(HeaderContext *c)
 {
-	for (uint32_t i = 0; i < vec_size(c->type_queue); i++)
+	for (int i = 0; i < vec_size(c->type_queue); i++)
 	{
 		Decl *decl = c->type_queue[i];
 		switch (decl->decl_kind)
@@ -771,7 +784,7 @@ static void process_queue(HeaderContext *c)
 	}
 	vec_resize(c->type_queue, 0);
 }
-void header_gen(Module **modules, unsigned module_count)
+void header_gen(Module **modules, int module_count)
 {
 	HTable table1, table2;
 	htable_init(&table1, 1024);
@@ -806,7 +819,7 @@ void header_gen(Module **modules, unsigned module_count)
 	PRINTF("\n#endif\n\n");
 
 	PRINTF("/* TYPES */\n");
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 		// Produce all constants.

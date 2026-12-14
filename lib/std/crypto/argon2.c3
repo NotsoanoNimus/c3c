@@ -9,6 +9,8 @@ module std::crypto::argon2;
 import std::bits, std::encoding::base64, std::hash::blake2, std::io, std::math;
 import std::thread;
 
+<* Disables argon2 multithreading *>
+$featdef ARGON2_FORCE_SEQUENTIAL;
 
 <* Each Argon2 block is a 1024-byte array. *>
 const sz BLOCK_SIZE = 1024;
@@ -17,13 +19,13 @@ const sz BLOCK_SIZE = 1024;
 const char VERSION = 0x13;
 
 <* Whether calls to Argon2 hashing will use parallelization with OS threads. *>
-const bool USE_THREADING = !$feature(ARGON2_FORCE_SEQUENTIAL) && (env::POSIX || env::WIN32);
+const bool USE_THREADING = !$feat(ARGON2_FORCE_SEQUENTIAL) && (env::POSIX || env::WIN32);
 
 <* Used for attempts at automatic C3 SIMD optimization with 256-bit vectors. *>
 typedef SimdVec @local = ulong[<4>] @simd;
 
 <* Values for this enumeration are sourced from the spec as variable `y` in the input configuration. *>
-constdef Argon2Algorithm : inline uint
+constset Argon2Algorithm : inline uint
 {
 	ARGON2_D = 0,
 	ARGON2_I = 1,
@@ -125,7 +127,14 @@ macro uint @le(val) @local => env::BIG_ENDIAN ??? bswap(val) : val;
 <* Force a value to be little-endian where required and return it as a char view. *>
 macro @le_c(val) @local => @as_char_view(env::BIG_ENDIAN ??? *&&bswap(val) : val);
 
-<* The internal round function of Argon2's BLAKE2-like compression function.  *>
+<*
+ The internal round function of Argon2's BLAKE2-like compression function.
+
+ @param [&inout] a
+ @param [&inout] b
+ @param [&inout] c
+ @param [&inout] d
+*>
 fn void _g(ulong* a, ulong *b, ulong* c, ulong* d) @local
 {
 	*a += *b + 2ul * (uint)*a * (uint)*b;
@@ -337,7 +346,7 @@ fn void hash_raw(char[] outbuf, char[] input, Argon2Options options) => @pool()
 {
 	char[64 + 2 * uint::size] digest @noinit @align(uint::size);
 
-	$if $feature(ARGON2_FORCE_SEQUENTIAL):
+	$if $feat(ARGON2_FORCE_SEQUENTIAL):
 		$echo "Argon2: forcing the use of sequential lane processing.";
 	$endif
 
@@ -508,7 +517,7 @@ fn String encode(Allocator allocator, char[] hash_value, Argon2Options options, 
 }
 
 <* A simple alias of `encode` implicitly using the temp allocator. *>
-macro tencode(char[] hash_value, Argon2Options options, char key_id = {})
+macro tencode(char[] hash_value, Argon2Options options, char[] key_id = {})
 	=> encode(tmem, hash_value, options, key_id: key_id);
 
 
@@ -599,7 +608,8 @@ fn void Argon2Decoded.free(&self)
 }
 
 <* Various descriptive faults must be defined for decoding incoming PHC String Format values. *>
-faultdef
+excuse
+{
 	BAD_PARAMETER_KEY,
 	BAD_PARAMETER_VALUE,
 	DUPLICATE_PARAMETERS,
@@ -617,8 +627,8 @@ faultdef
 	NOT_ENOUGH_PARAMETERS,
 	MISSING_ITERATIONS,
 	MISSING_MEM_SIZE,
-	MISSING_PARALLELISM;
-
+	MISSING_PARALLELISM
+}
 <* Helper macro for marking a parameter as seen or throwing if it was already seen. *>
 macro @saw(#field) @local
 {

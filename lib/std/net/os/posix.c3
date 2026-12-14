@@ -1,6 +1,7 @@
-module std::net::os @if(env::POSIX && SUPPORTS_INET);
+module std::net::os @feat(POSIX);
 import std::io, libc;
 
+const int F_GETFD = 1;
 const int F_GETFL = 3;
 const int F_SETFL = 4;
 
@@ -23,6 +24,8 @@ extern fn CInt listen(NativeSocket socket, CInt backlog);
 extern fn NativeSocket accept(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
 extern fn CInt poll(Posix_pollfd* fds, Posix_nfds_t nfds, CInt timeout);
 extern fn NativeSocket socketpair(AIFamily domain, AISockType type, AIProtocol protocol, NativeSocket[2]* sv);
+extern fn CInt getsockname(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
+extern fn CInt getpeername(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
 
 const CUShort POLLIN      = 0x0001;
 const CUShort POLLPRI     = 0x0002;
@@ -55,6 +58,11 @@ fn fault convert_error(Errno error)
 fn fault socket_error()
 {
 	return convert_error(libc::errno());
+}
+
+fn fault connect_error(CInt error)
+{
+	return convert_error((Errno)error);
 }
 
 macro bool NativeSocket.is_valid(self)

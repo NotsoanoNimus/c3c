@@ -13,20 +13,15 @@
  *
  * @param c the current context.
  */
-inline void advance(ParseContext *c)
+void advance(ParseContext *c)
 {
-	if (tok_is(c, TOKEN_EOF))
-	{
-		return;
-	}
+	if (tok_is(c, TOKEN_EOF)) return;
+
 	c->tok = c->lexer.token_type;
 	c->data = c->lexer.data;
 	c->prev_span = c->span;
 	c->span = c->lexer.tok_span;
-	if (!lexer_next_token(&c->lexer))
-	{
-		exit_compiler(1);
-	}
+	if (!lexer_next_token(&c->lexer)) exit_compiler(1);
 }
 
 bool try_consume(ParseContext *c, TokenType type)
@@ -41,10 +36,7 @@ bool try_consume(ParseContext *c, TokenType type)
 
 bool consume(ParseContext *c, TokenType type, const char *message, ...)
 {
-	if (try_consume(c, type))
-	{
-		return true;
-	}
+	if (try_consume(c, type)) return true;
 
 	va_list args;
 	va_start(args, message);
@@ -178,6 +170,7 @@ bool parse_stdin(void)
 	stdin_file = (File){
 			.name = "stdin",
 			.file_id = STDIN_FILE_ID,
+			.kind = FILE_KIND_STDIN,
 			.full_path = "<stdin>",
 			.dir_path = "",
 	};
@@ -212,6 +205,7 @@ bool parse_stdin(void)
 	memcpy(stdin_data, data, len + 1);
 	if (data != buffer) free(data);
 	stdin_file.contents = stdin_data;
+	stdin_file.content_len = len;
 	CompilationUnit *unit = unit_create(&stdin_file);
 	ParseContext parse_context = { .unit = unit };
 	parse_context.lexer = (Lexer) { .file = &stdin_file, .context =  &parse_context };

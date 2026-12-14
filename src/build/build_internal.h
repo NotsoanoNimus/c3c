@@ -11,6 +11,7 @@ typedef struct
 {
 	const char *file;
 	const char *target;
+	bool is_template;
 } BuildParseContext;
 
 typedef struct
@@ -44,6 +45,18 @@ static const char *wincrt_linking[5] = {
 	[WIN_CRT_STATIC_DEBUG] = "static-debug",
 };
 
+static const char *win_subsystem[9] = {
+	[WIN_SUBSYSTEM_CONSOLE] = "console",
+	[WIN_SUBSYSTEM_WINDOWS] = "windows",
+	[WIN_SUBSYSTEM_NATIVE] = "native",
+	[WIN_SUBSYSTEM_POSIX] = "posix",
+	[WIN_SUBSYSTEM_BOOT_APPLICATION] = "boot",
+	[WIN_SUBSYSTEM_EFI_APPLICATION] = "efi-app",
+	[WIN_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER] = "efi-boot",
+	[WIN_SUBSYSTEM_EFI_ROM] = "efi-rom",
+	[WIN_SUBSYSTEM_EFI_RUNTIME_DRIVER] = "efi-runtime"
+};
+
 static const char *optsizes[3] = {
 	[SIZE_OPTIMIZATION_NONE] = "none",
 	[SIZE_OPTIMIZATION_SMALL] = "small",
@@ -60,6 +73,13 @@ static const char *linker_kind[3] = {
 	[LINKER_TYPE_BUILTIN] = "builtin",
 	[LINKER_TYPE_CC] = "cc",
 	[LINKER_TYPE_CUSTOM] = "custom"
+};
+
+static const char *stats_modes[4] = {
+	[STATS_NONE] = "none",
+	[STATS_SUMMARY] = "summary",
+	[STATS_FULL] = "full",
+	[STATS_JSON] = "json",
 };
 
 static const char *on_off[2] = {
@@ -79,6 +99,19 @@ static const char *riscv_abi[3] = {
 	[RISCV_ABI_INT_ONLY] = "int-only",
 	[RISCV_ABI_FLOAT] = "float",
 	[RISCV_ABI_DOUBLE] = "double",
+};
+
+static const char *stack_probe[3] = {
+	[STACK_PROBE_NONE] = "none",
+	[STACK_PROBE_CALL] = "call",
+	[STACK_PROBE_INLINE] = "inline",
+};
+
+static const char *stack_protector[4] = {
+	[STACK_PROTECTOR_NONE] = "none",
+	[STACK_PROTECTOR_BASIC] = "basic",
+	[STACK_PROTECTOR_STRONG] = "strong",
+	[STACK_PROTECTOR_ALL] = "all",
 };
 
 static const char *win64_simd_type[2] = {
@@ -122,9 +155,8 @@ static const char *test_log_levels[6] = {
 	[TESTLOGLEVEL_CRITICAL] = "critical",
 };
 
-static const char *backends[3] = {
+static const char *backends[] = {
 		[BACKEND_LLVM] = "llvm",
-		[BACKEND_TB] = "tb",
 		[BACKEND_C] = "c",
 };
 
@@ -164,7 +196,10 @@ static const char *sanitize_modes[4] = {
 
 JSONObject *project_json_load(const char **filename_ref);
 Project *project_load(const char **filename_ref);
-BuildTarget *project_select_target(const char *filename, Project *project, const char *optional_target);
+BuildTarget *project_select_target(const char *filename, Project *project, const char *optional_target, CompilerCommand compiler_command);
+const char **project_dependency_order(const char *filename, Project *project, BuildTarget *target);
+JSONObject *read_library_manifest_for_path(const char *lib_path, const char **manifest_path_ref);
+JSONObject *load_library_manifest(const char *lib_path, const char **error_ref, const char **manifest_path_ref);
 
 const char *get_string(BuildParseContext context, JSONObject *table, const char *key, const char *default_value);
 int get_valid_bool(BuildParseContext context, JSONObject *json, const char *key, int default_val);

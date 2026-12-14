@@ -11,6 +11,9 @@
 extern bool SetConsoleCP(uint32_t codepage);
 extern bool SetConsoleOutputCP(uint32_t codepage);
 #endif
+#ifdef __linux__
+#include <signal.h>
+#endif
 
 bool debug_log = false;
 
@@ -22,11 +25,20 @@ NORETURN void exit_compiler(int exit_value)
 	longjmp(on_error_jump, exit_value);
 }
 
-static void cleanup()
+static void cleanup(void)
 {
+	// Must run before the memory is released: the paths live in the arena.
+	dir_delete_registered();
 	symtab_destroy();
 	memory_release();
 }
+
+#ifdef __linux__
+NORETURN void segfault_handler(int signal)
+{
+	FATAL_ERROR("Segmentation Fault");
+}
+#endif
 
 const char *compiler_exe_name;
 
@@ -34,17 +46,13 @@ int main_real(int argc, const char *argv[])
 {
 	srand((unsigned int)time(NULL));
 	compiler_exe_name = argv[0];
-#ifdef __OpenBSD__
-	// override data size constrain set up by the system */
-	struct rlimit l;
-	getrlimit(RLIMIT_DATA, &l);
-	l.rlim_cur = l.rlim_max;
-	setrlimit(RLIMIT_DATA, &l);
-#endif
 #if PLATFORM_WINDOWS
 	// Set the console input and output codepage to utf8 to handle utf8 text correctly
 	SetConsoleCP(65001);
 	SetConsoleOutputCP(65001);
+#endif
+#ifdef __linux__
+	signal(SIGSEGV, segfault_handler);
 #endif
 	bench_begin();
 
@@ -97,31 +105,35 @@ int main_real(int argc, const char *argv[])
 		case COMMAND_COMPILE_RUN:
 		case COMMAND_DYNAMIC_LIB:
 		case COMMAND_STATIC_LIB:
+		case COMMAND_SOURCE_LIB:
 		case COMMAND_COMPILE_BENCHMARK:
 		case COMMAND_COMPILE_TEST:
 			compile_target(&build_options);
 			break;
 		case COMMAND_DOCGEN:
-			if (vec_size(build_options.files) > 0)
-			{
-				compile_target(&build_options);
-			}
-			else
+			if (build_options.is_project)
 			{
 				compile_file_list(&build_options);
 			}
-			break;
-		case COMMAND_CLEAN:
-			compile_clean(&build_options);
+			else
+			{
+				compile_target(&build_options);
+			}
 			break;
 		case COMMAND_VENDOR_FETCH:
 			vendor_fetch(&build_options);
 			break;
-		case COMMAND_CLEAN_RUN:
+		case COMMAND_FETCH:
+			fetch(&build_options);
+			break;
+		case COMMAND_FETCH_INFO:
+			fetch_info(&build_options);
+			break;
+		case COMMAND_FETCH_LIST:
+			fetch_list(&build_options);
+			break;
 		case COMMAND_BUILD:
 		case COMMAND_RUN:
-		case COMMAND_DIST:
-		case COMMAND_BENCH:
 		case COMMAND_BENCHMARK:
 		case COMMAND_TEST:
 			compile_file_list(&build_options);
@@ -151,8 +163,7 @@ int main_real(int argc, const char *argv[])
 			UNREACHABLE
 	}
 
-	symtab_destroy();
-	memory_release();
+	cleanup();
 	return 0;
 }
 
@@ -161,7 +172,7 @@ int main_real(int argc, const char *argv[])
 int wmain(int argc, const uint16_t *argv[])
 {
 	char **args = cmalloc(sizeof(void *) * (unsigned)argc);
-	for (unsigned i = 0; i < (unsigned)argc; i++)
+	for (int i = 0; i < (int)argc; i++)
 	{
 		args[i] = win_utf16to8(argv[i]);
 	}

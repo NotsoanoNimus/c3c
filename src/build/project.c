@@ -15,16 +15,26 @@ const char *project_default_keys[][2] = {
 		{"build-dir", "Build location, where intermediate files are placed by default, relative to project file."},
 		{"c-include-dirs", "Set the include directories for C sources."},
 		{"c-sources", "Set the C sources to be compiled."},
-		{"cc", "Set C compiler (defaults to 'cc')."},
+		{"cc", "Set C compiler."},
 		{"cflags", "C compiler flags."},
+		{"compiler-rt-module", "Override the compiler runtime module (default: compiler_rt)."},
+		{"compress", "Compress a 'source-lib' target into a single .c3l file, otherwise output an uncompressed directory (default: true)."},
 		{"cpu", "CPU name, used for optimizations in the compiler backend."},
 		{"cpu-flags", "Set the cpu flags to add or remove with the format '+avx,-sse'."},
+		{"data-sections", "Place each global variable in its own section, so the linker can discard unused ones (no effect on Mach-O)."},
 		{"debug-info", "Debug level: none, line-tables, full."},
 		{"dependencies", "C3 library dependencies for all targets."},
 		{"dependency-search-paths", "The C3 library search paths."},
+		{"env", "Environment variables (NAME=value) set for the 'exec' scripts of all targets."},
 		{"exec", "Scripts run for all targets."},
 		{"features", "Features enabled for all targets."},
+		{"fetch-url", "Registry that 'dependencies' written as <namespace>/<name>[@<version>] are fetched from, --fetch-url overrides it. A dependency can name its own registry with <url>:<namespace>/<name>[@<version>]."},
 		{"fp-math", "Set math behaviour: `strict`, `relaxed` or `fast`."},
+		{"function-sections", "Place each function in its own section, so the linker can discard unused ones (no effect on Mach-O)."},
+		{"implicit-float", "Allow implicit use of floating point instructions. (default: true)"},
+		{"ios-min-version", "Set the minimum iOS version to compile for."},
+		{"ios-sdk", "Set the directory for the iOS SDK for cross compilation."},
+		{"ios-sdk-version", "Set the iOS SDK compiled for." },
 		{"langrev", "Version of the C3 language used."},
 		{"link-args", "Linker arguments for all targets."},
 		{"link-libc", "Link libc (default: true)."},
@@ -38,7 +48,9 @@ const char *project_default_keys[][2] = {
 		{"loop-vectorize", "Force enable/disable loop auto-vectorization."},
 		{"macos-min-version", "Set the minimum MacOS version to compile for."},
 		{"macos-sdk", "Set the directory for the MacOS SDK for cross compilation."},
+		{"infinite-loop-detect", "Panic on empty infinite loops in safe mode."},
 		{"macos-sdk-version", "Set the MacOS SDK compiled for." },
+		{"max-vector-size", "Set the maximum allowed vector size in bits."},
 		{"memory-env", "Set the memory environment: normal, small, tiny, none."},
 		{"merge-functions", "Force enable/disable function merging."},
 		{"no-entry", "Do not generate (or require) a main function."},
@@ -59,9 +71,13 @@ const char *project_default_keys[][2] = {
 		{"exec-dir", "The directory where 'exec' is run."},
 		{"show-backtrace", "Print backtrace on signals."},
 		{"single-module", "Compile all modules together, enables more inlining."},
+		{"split-modules", "Split large modules into several object files to compile them in parallel."},
 		{"slp-vectorize", "Force enable/disable SLP auto-vectorization."},
 		{"soft-float", "Output soft-float functions."},
+		{"stack-probe", "Set the stack argument probing mode: none, call (default), inline."},
+		{"stack-protector", "Set the stack protection level: none, basic (default), strong, all."},
 		{"sources", "Paths to project sources for all targets."},
+		{"static-analysis", "Run static analysis, such as null pointer tracking (default: true)."},
 		{"strip-unused", "Strip unused code and globals from the output. (default: true)"},
 		{"symtab", "Sets the preferred symtab size."},
 		{"target", "Compile for a particular architecture + OS target."},
@@ -77,6 +93,7 @@ const char *project_default_keys[][2] = {
 		{"wincrt", "Windows CRT linking: none, static-debug, static, dynamic-debug (default if debug info enabled), dynamic (default)."},
 		{"windef", "Windows def file, used as an alternative to dllexport when exporting a DLL."},
 		{"win-sdk", "Set the path to Windows system library files for cross compilation."},
+		{"win-subsystem", "Windows subsystem: console (default), windows (default if @winmain present), native, posix, boot, efi-app, efi-boot, efi-rom or efi-runtime."},
 		{"x86-stack-struct-return", "Return structs on the stack for x86."},
 		{"x86cpu", "Set general level of x64 cpu: baseline, ssse3, sse4, avx1, avx2-v1, avx2-v2 (Skylake/Zen1+), avx512 (Icelake/Zen4+), native."},
 		{"x86vec", "Set max type of vector use: none, mmx, sse, avx, avx512, native."},
@@ -96,22 +113,33 @@ const char* project_target_keys[][2] = {
 		{"c-include-dirs-override", "Additional C sources include directories for the target, overriding global settings."},
 		{"c-sources", "Additional C sources to be compiled for the target."},
 		{"c-sources-override", "C sources to be compiled, overriding global settings."},
-		{"cc", "Set C compiler (defaults to 'cc')."},
+		{"cc", "Set C compiler."},
 		{"cflags", "Additional C compiler flags for the target."},
 		{"cflags-override", "C compiler flags for the target, overriding global settings."},
+		{"compiler-rt-module", "Override the compiler runtime module (default: compiler_rt)."},
+		{"compress", "Compress a 'source-lib' target into a single .c3l file, otherwise output an uncompressed directory (default: true)."},
 		{"cpu", "CPU name, used for optimizations in the compiler backend."},
 		{"cpu-flags", "Additional cpu flags to add or remove with the format '+avx,-sse'."},
 		{"cpu-flags-override", "Additional cpu flags to add or remove with the format '+avx,-sse', overriding global settings."},
+		{"data-sections", "Place each global variable in its own section, so the linker can discard unused ones (no effect on Mach-O)."},
 		{"debug-info", "Debug level: none, line-tables, full."},
 		{"dependencies", "Additional C3 library dependencies for the target."},
 		{"dependencies-override", "C3 library dependencies for this target, overriding global settings."},
 		{"dependency-search-paths", "Additional C3 library search paths for the target."},
 		{"dependency-search-paths-override", "C3 library search paths for this target, overriding global settings."},
+		{"depends-on", "Targets that are built before this target, in the order listed."},
+		{"env", "Additional environment variables (NAME=value) set for the 'exec' scripts of the target."},
+		{"env-override", "Environment variables (NAME=value) set for the 'exec' scripts of the target, overriding global settings."},
 		{"exec", "Additional scripts to run for the target."},
 		{"exec-override", "Scripts to run for this target, overriding global settings."},
 		{"extension", "Override the default file extension for the build output."},
 		{"features", "Features enabled for all targets."},
 		{"fp-math", "Set math behaviour: `strict`, `relaxed` or `fast`."},
+		{"function-sections", "Place each function in its own section, so the linker can discard unused ones (no effect on Mach-O)."},
+		{"implicit-float", "Allow implicit use of floating point instructions. (default: true)"},
+		{"ios-min-version", "Set the minimum iOS version to compile for."},
+		{"ios-sdk", "Set the directory for the iOS SDK for cross compilation."},
+		{"ios-sdk-version", "Set the iOS SDK compiled for." },
 		{"langrev", "Version of the C3 language used."},
 		{"link-args", "Additional linker arguments for the target."},
 		{"link-args-override", "Linker arguments for this target, overriding global settings."},
@@ -128,7 +156,9 @@ const char* project_target_keys[][2] = {
 		{"loop-vectorize", "Force enable/disable loop auto-vectorization."},
 		{"macos-min-version", "Set the minimum MacOS version to compile for."},
 		{"macos-sdk", "Set the directory for the MacOS SDK for cross compilation."},
+		{"infinite-loop-detect", "Panic on empty infinite loops in safe mode."},
 		{"macos-sdk-version", "Set the MacOS SDK compiled for." },
+		{"max-vector-size", "Set the maximum allowed vector size in bits."},
 		{"memory-env", "Set the memory environment: normal, small, tiny, none."},
 		{"merge-functions", "Force enable/disable function merging."},
 		{"name", "Set the name to be different from the target name."},
@@ -139,6 +169,7 @@ const char* project_target_keys[][2] = {
 		{"output", "Output location, relative to project file."},
 		{"panic-msg", "Turn panic message output on or off."},
 		{"panicfn", "Override the panic function."},
+		{"template", "Use a template configuration from a library, format 'library/template'."},
 		{"quiet", "Silence unnecessary output."},
 		{"reloc", "Relocation model: none, pic, PIC, pie, PIE."},
 		{"riscv-abi", "RiscV ABI: int-only, float, double."},
@@ -149,10 +180,14 @@ const char* project_target_keys[][2] = {
 		{"exec-dir", "The directory where 'exec' is run."},
 		{"show-backtrace", "Print backtrace on signals."},
 		{"single-module", "Compile all modules together, enables more inlining."},
+		{"split-modules", "Split large modules into several object files to compile them in parallel."},
 		{"slp-vectorize", "Force enable/disable SLP auto-vectorization."},
 		{"soft-float", "Output soft-float functions."},
+		{"stack-probe", "Set the stack argument probing mode for this target: none, call (default), inline."},
+		{"stack-protector", "Set the stack protection level for this target: none, basic (default), strong, all."},
 		{"sources", "Additional paths to project sources for the target."},
 		{"sources-override", "Paths to project sources for this target, overriding global settings."},
+		{"static-analysis", "Run static analysis, such as null pointer tracking (default: true)."},
 		{"strip-unused", "Strip unused code and globals from the output. (default: true)"},
 		{"symtab", "Sets the preferred symtab size."},
 		{"target", "Compile for a particular architecture + OS target."},
@@ -160,7 +195,7 @@ const char* project_target_keys[][2] = {
 		{"test-sources-override", "Paths to project test sources for this target, overriding global settings."},
 		{"testfn", "Override the test function."},
 		{"trap-on-wrap", "Make signed and unsigned integer overflow generate a panic rather than wrapping."},
-		{"type", "Type of output, one of 'executable', 'static-lib', 'dynamic-lib', 'benchmark', 'test', 'object-files' and 'prepare'." },
+		{"type", "Type of output, one of 'executable', 'static-lib', 'dynamic-lib', 'benchmark', 'test', 'object-files', 'prepare' and 'source-lib'." },
 		{"unroll-loops", "Force enable/disable loop unrolling optimization."},
 		{"use-stdlib", "Include the standard library (default: true)."},
 		{"vendor", "Vendor specific extensions, ignored by c3c."},
@@ -169,6 +204,7 @@ const char* project_target_keys[][2] = {
 		{"wincrt", "Windows CRT linking: none, static-debug, static, dynamic-debug (default if debug info enabled), dynamic (default)."},
 		{"windef", "Windows def file, used as an alternative to dllexport when exporting a DLL."},
 		{"win-sdk", "Set the path to Windows system library files for cross compilation."},
+		{"win-subsystem", "Windows subsystem: console (default), windows (default if @winmain present), native, posix, boot, efi-app, efi-boot, efi-rom or efi-runtime."},
 		{"x86-stack-struct-return", "Return structs on the stack for x86."},
 		{"x86cpu", "Set general level of x64 cpu: baseline, ssse3, sse4, avx1, avx2-v1, avx2-v2 (Skylake/Zen1+), avx512 (Icelake/Zen4+), native."},
 		{"x86vec", "Set max type of vector use: none, mmx, sse, avx, avx512, native."},
@@ -182,12 +218,63 @@ const int project_deprecated_target_keys_count = ELEMENTLEN(project_deprecated_t
 #define GET_SETTING(type__, key__, strings__, comment__) \
   (type__)get_valid_string_setting(context, json, key__, strings__, 0, ELEMENTLEN(strings__), comment__)
 
+const char *check_output_extension(const char *extension)
+{
+	if (extension[0] != '.') return "it must start with a '.'";
+	if (!extension[1]) return "it must have a name after the '.'";
+	for (const char *c = extension; *c; c++)
+	{
+		if (*c == '/' || *c == '\\') return "it may not contain path separators";
+		if ((unsigned char)*c < 0x20 || *c == 0x7F) return "it may not contain control characters";
+	}
+	return NULL;
+}
+
+const char *parse_author(const char *author, AuthorEntry *entry)
+{
+	const char *ptr = author;
+	unsigned char c;
+	while ((c = (unsigned char)*ptr++) != 0) // NOLINT
+	{
+		if (c < 0x20 || c == 0x7F) return "it may not contain control characters";
+	}
+	const char *email_start = strstr(author, "<");
+	if (!email_start)
+	{
+		*entry = (AuthorEntry) { str_trim(str_dup(author)), NULL };
+		if (!entry->author[0]) return "the name is empty";
+		return NULL;
+	}
+	const char *end = strstr(email_start + 1, ">");
+	if (!end || end[1] != 0) return "expected an e-mail address between '< >'";
+	const char *email = str_trim(str_copy(email_start + 1, end - email_start - 1));
+	if (!email[0]) return "expected an e-mail address between '< >'";
+	if (strchr(email, '<')) return "the e-mail may not contain '<'";
+	*entry = (AuthorEntry) { str_trim(str_copy(author, email_start - author)), email };
+	return NULL;
+}
+
+void author_list_add(AuthorEntry **list_ref, AuthorEntry entry)
+{
+	FOREACH_IDX(i, AuthorEntry, existing, *list_ref)
+	{
+		bool same_name = entry.author[0] && str_eq(existing.author, entry.author); // NOLINT
+		bool same_email = entry.email && existing.email && str_eq(existing.email, entry.email);
+		if (!same_name && !same_email) continue;
+		if (entry.author[0]) (*list_ref)[i].author = entry.author;
+		if (entry.email) (*list_ref)[i].email = entry.email;
+		return;
+	}
+	vec_add(*list_ref, entry);
+}
+
 // Json -> target / default target
 static void load_into_build_target(BuildParseContext context, JSONObject *json, BuildTarget *target)
 {
-	if (context.target)
+	if (context.target || context.is_template)
 	{
-		check_json_keys(project_target_keys, project_target_keys_count, project_deprecated_target_keys, project_deprecated_target_keys_count, json, context.target, "--list-project-properties");
+		check_json_keys(project_target_keys, project_target_keys_count, project_deprecated_target_keys, project_deprecated_target_keys_count,
+		                json, context.target ? context.target : "template", "--list-project-properties");
 	}
 	else
 	{
@@ -239,10 +326,14 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 		// The output extension
 		target->extension = get_string(context, json, "extension", target->extension);
 
-		if (target->extension && target->extension[0] != '.')
+		if (target->extension)
 		{
-			error_exit("Error reading %s: output extension '%s' must start with a '.'", context.file, target->extension);
+			const char *error = check_output_extension(target->extension);
+			if (error) error_exit("Error reading %s: invalid output extension '%s', %s.", context.file, target->extension, error);
 		}
+
+		// Targets to build first
+		append_strings_to_strings(&target->depends_on, get_optional_string_array(context, json, "depends-on"));
 	}
 	else
 	{
@@ -250,25 +341,36 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 		AuthorEntry *author_list = NULL;
 		FOREACH(const char *, author, authors)
 		{
-			const char *email_start = strstr(author, "<");
-			if (email_start)
-			{
-				const char *end = strstr(email_start + 1, ">");
-				if (!end || end[1] != 0 || email_start + 1 == end) error_exit("Error reading %s: invalid author format '%s', expected an e-mail address between '< >'.", context.file, author);
-				const char *email = str_trim(str_copy(email_start + 1, end - email_start - 1));
-				AuthorEntry entry = { str_trim(str_copy(author, email_start - author)), email };
-				vec_add(author_list, entry);
-			}
-			else
-			{
-				AuthorEntry entry = { str_trim(str_dup(author)), NULL };
-				vec_add(author_list, entry);
-			}
+			AuthorEntry entry;
+			const char *error = parse_author(author, &entry);
+			if (error) error_exit("Error reading %s: invalid author format '%s', %s.", context.file, author, error);
+			vec_add(author_list, entry);
 		}
 		target->authors = author_list;
 	}
 	// "Before compilation" execution
 	APPEND_STRING_LIST(&target->exec, "exec");
+
+	if (context.target)
+	{
+		const char **env_override = get_optional_string_array(context, json, "env-override");
+		if (env_override) target->env = env_override;
+	}
+	append_strings_to_strings(&target->env, get_optional_string_array(context, json, "env"));
+	FOREACH(const char *, env, target->env)
+	{
+		const char *eq = strchr(env, '=');
+		bool valid = eq && eq != env && !char_is_digit(env[0]);
+		for (const char *c = env; valid && c < eq; c++) valid = char_is_alphanum_(*c);
+		if (!valid)
+		{
+			scratch_buffer_clear();
+			scratch_buffer_append(env);
+			char *env_copy = scratch_buffer_to_string();
+			str_elide_in_place(env_copy, 32);
+			error_exit("Error reading %s: invalid 'env' entry '%s', expected 'NAME=value' where NAME contains only letters, digits and '_'.", context.file, env_copy);
+		}
+	}
 
 	// CFlags
 	target->cflags = get_cflags(context, json, target->cflags);
@@ -300,6 +402,7 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 
 	// Dependencies
 	APPEND_STRING_LIST(&target->libs, "dependencies");
+	convert_library_paths_to_plain_library_names(target->libs);
 
 	FOREACH(const char *, name, target->libs)
 	{
@@ -331,6 +434,10 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	target->slp_vectorization = (AutoVectorization)get_valid_bool(context, json, "slp-vectorize", target->slp_vectorization);
 	target->unroll_loops = (UnrollLoops)get_valid_bool(context, json, "unroll-loops", target->unroll_loops);
 	target->merge_functions = (MergeFunctions)get_valid_bool(context, json, "merge-functions", target->merge_functions);
+	target->infinite_loop_detect = (InfiniteLoopDetect)get_valid_bool(context, json, "infinite-loop-detect", target->infinite_loop_detect);
+	target->data_sections = (SectionsSetting)get_valid_bool(context, json, "data-sections", target->data_sections);
+	target->function_sections = (SectionsSetting)get_valid_bool(context, json, "function-sections", target->function_sections);
+	target->no_compress = !get_valid_bool(context, json, "compress", !target->no_compress);
 
 	static const char *opt_settings[8] = {
 			[OPT_SETTING_O0] = "O0",
@@ -359,10 +466,12 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	                                                         target->feature.panic_level);
 
 	// Overridden name
-	target->output_name = get_optional_string(context, json, "name");
+	const char* name = get_optional_string(context, json, "name");
+	if (name) target->output_name = name;
 
 	// Single module
 	target->single_module = (SingleModule) get_valid_bool(context, json, "single-module", target->single_module);
+	target->split_modules = (SplitModules) get_valid_bool(context, json, "split-modules", target->split_modules);
 
 	// Memory environment for memory constrained environments.
 	MemoryEnvironment env = GET_SETTING(MemoryEnvironment, "memory-env", memory_environment, "one of 'normal', 'small', 'tiny' or 'none'.");
@@ -482,15 +591,30 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	// windef
 	target->win.def = get_string(context, json, "windef", target->win.def);
 
+	// win-subsystem
+	WinSubsystem win_subsystem_val = GET_SETTING(WinSubsystem, "win-subsystem", win_subsystem, "`console`, `windows`, `native`, `posix`, `boot`, "
+			"`efi-app`, `efi-boot`, `efi-rom`, or `efi-runtime`");
+	if (win_subsystem_val != WIN_SUBSYSTEM_DEFAULT) target->win.subsystem = win_subsystem_val;
+
 	// macossdk
 	target->macos.sysroot = get_string(context, json, "macos-sdk", target->macos.sysroot);
 	if (!target->macos.sysroot) target->macos.sysroot = get_string(context, json, "macossdk", NULL);
 
+	// iossdk
+	target->ios.sysroot = get_string(context, json, "ios-sdk", target->ios.sysroot);
+	if (!target->ios.sysroot) target->ios.sysroot = get_string(context, json, "iossdk", NULL);
+
 	// macos-min-version
 	target->macos.min_version = get_string(context, json, "macos-min-version", target->macos.min_version);
 
+	// ios-min-version
+	target->ios.min_version = get_string(context, json, "ios-min-version", target->ios.min_version);
+
 	// macos-sdk-version
 	target->macos.sdk_version = get_string(context, json, "macos-sdk-version", target->macos.sdk_version);
+
+	// ios-sdk-version
+	target->ios.sdk_version = get_string(context, json, "ios-sdk-version", target->ios.sdk_version);
 
 	// Linux crt
 	target->linuxpaths.crt = get_string(context, json, "linux-crt", target->linuxpaths.crt);
@@ -511,6 +635,14 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	LinuxLibc linux_libc = GET_SETTING(LinuxLibc, "linux-libc", linuxlibc, "`gnu`, `musl` or `host`.");
 	if (linux_libc > -1) target->linuxpaths.libc = linux_libc;
 
+	// stack-probe
+	StackProbe stack_probe_val = GET_SETTING(StackProbe, "stack-probe", stack_probe, "`none`, `call` or `inline`");
+	if (stack_probe_val != STACK_PROBE_NOT_SET) target->stack_probe = stack_probe_val;
+
+	// stack-protector
+	StackProtector stack_protector_val = GET_SETTING(StackProtector, "stack-protector", stack_protector, "`none`, `basic`, `strong` or `all`");
+	if (stack_protector_val != STACK_PROTECTOR_NOT_SET) target->stack_protector = stack_protector_val;
+
 	// version
 	target->version = get_string(context, json, "version", target->version);
 
@@ -522,6 +654,9 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 
 	// testfn
 	target->testfn = get_string(context, json, "testfn", target->testfn);
+
+	// compiler-rt-module
+	target->compiler_rt_module = get_string(context, json, "compiler-rt-module", target->compiler_rt_module);
 
 	// benchfn
 	target->benchfn = get_string(context, json, "benchfn", target->benchfn);
@@ -559,6 +694,9 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	// use-stdlib
 	target->use_stdlib = (UseStdlib) get_valid_bool(context, json, "use-stdlib", target->use_stdlib);
 
+	// static-analysis
+	target->static_analysis = (StaticAnalysis) get_valid_bool(context, json, "static-analysis", target->static_analysis);
+
 	// emit-stdlib
 	target->emit_stdlib = (EmitStdlib) get_valid_bool(context, json, "emit-stdlib", target->emit_stdlib);
 
@@ -567,6 +705,7 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 
 	// single-module
 	target->single_module = (SingleModule) get_valid_bool(context, json, "single-module", target->single_module);
+	target->split_modules = (SplitModules) get_valid_bool(context, json, "split-modules", target->split_modules);
 
 	// Trap on wrap
 	target->feature.trap_on_wrap = get_valid_bool(context, json, "trap-on-wrap", target->feature.trap_on_wrap);
@@ -574,6 +713,9 @@ static void load_into_build_target(BuildParseContext context, JSONObject *json, 
 	// Use the fact that they correspond to 0, 1, -1
 	target->feature.x86_struct_return = get_valid_bool(context, json, "x86-stack-struct-return",
 	                                                   target->feature.x86_struct_return);
+
+	// Implicit float
+	target->feature.implicit_float = (ImplicitFloat) get_valid_bool(context, json, "implicit-float", target->feature.implicit_float);
 
 	// Soft float
 	target->feature.soft_float = get_valid_bool(context, json, "soft-float", target->feature.soft_float);
@@ -593,6 +735,219 @@ static void duplicate_prop(const char ***prop_ref)
 	}
 	*prop_ref = copy;
 }
+
+static void parse_template_ref(const char *ref, const char **lib_name, const char **template_name)
+{
+	const char *sep = strchr(ref, '/');
+	if (!sep || sep == ref || sep[1] == '\0' || strchr(sep + 1, '/'))
+	{
+		error_exit("Error reading project: invalid template reference '%s', expected 'library/template'.", ref);
+	}
+	*lib_name = str_copy(ref, sep - ref);
+	*template_name = str_copy(sep + 1, strlen(sep + 1));
+	if (!str_is_valid_lowercase_name(*lib_name))
+	{
+		error_exit("Error reading project: invalid library name '%s' in template reference '%s' - it should only contain alphanumerical letters and '_'.", *lib_name, ref);
+	}
+	if (!str_is_valid_lowercase_name(*template_name))
+	{
+		error_exit("Error reading project: invalid template name '%s' in template reference '%s' - it should only contain alphanumerical letters and '_'.", *template_name, ref);
+	}
+}
+
+static JSONObject* resolve_template(BuildTarget *target, const char *template_ref, const char **manifest_path_ref)
+{
+	const char *lib_name;
+	const char *template_name;
+	parse_template_ref(template_ref, &lib_name, &template_name);
+
+	bool found_dep = false;
+	FOREACH(const char *, dep, target->libs)
+	{
+		if (str_eq(dep, lib_name))
+		{
+			found_dep = true;
+			break;
+		}
+	}
+	if (!found_dep)
+	{
+		error_exit("Error reading project: template '%s' references library '%s' which is not listed in 'dependencies'.", template_ref, lib_name);
+	}
+
+	JSONObject *manifest = NULL;
+	static const char *c3lib_suffix = ".c3l";
+	const char **c3_libs = NULL;
+	if (vec_size(target->libdirs))
+	{
+		FOREACH(const char *, dir, target->libdirs)
+		{
+			file_add_wildcard_files(&c3_libs, dir, false, &c3lib_suffix, 1);
+		}
+	}
+	else
+	{
+		file_add_wildcard_files(&c3_libs, ".", false, &c3lib_suffix, 1);
+	}
+
+	FOREACH(const char *, lib_path, c3_libs)
+	{
+		const char *manifest_path = NULL;
+		JSONObject *candidate = read_library_manifest_for_path(lib_path, &manifest_path);
+		if (!candidate) continue;
+		BuildParseContext manifest_context = { .file = manifest_path };
+		const char *provides = get_optional_string(manifest_context, candidate, "provides");
+		if (provides && str_eq(provides, lib_name))
+		{
+			manifest = candidate;
+			*manifest_path_ref = manifest_path;
+			break;
+		}
+	}
+
+	if (!manifest)
+	{
+		error_exit("Error reading project: could not find manifest for library '%s' needed by template '%s'.", lib_name, template_ref);
+	}
+
+	JSONObject *templates = json_map_get(manifest, "templates");
+	if (!templates || templates->type != J_OBJECT)
+	{
+		error_exit("Error reading %s: library '%s' does not define any templates.", *manifest_path_ref, lib_name);
+	}
+
+	JSONObject *template = json_map_get(templates, template_name);
+	if (!template)
+	{
+		error_exit("Error reading %s: template '%s' not found in library '%s'.", *manifest_path_ref, template_name, lib_name);
+	}
+	if (template->type != J_OBJECT)
+	{
+		error_exit("Error reading %s: template '%s' in library '%s' is not a JSON object.", *manifest_path_ref, template_name, lib_name);
+	}
+
+	return template;
+}
+
+// These keys are not expanded
+static const char *env_unexpanded_keys[] = { "$schema", "exec", "exec-override", "targets", "type", "vendor" };
+
+// Expand ${NAME}, while `$${` is a literal '${'. Any other '$' is kept as is.
+// On failure NULL is returned and the problem is described in `problem_ref`.
+static const char *expand_env_string(const char *str, const char **problem_ref)
+{
+	*problem_ref = NULL;
+	if (!strstr(str, "${")) return str;
+	scratch_buffer_clear();
+	for (const char *p = str; *p; p++)
+	{
+		// No `$`
+		if (p[0] != '$')
+		{
+			scratch_buffer_append_char(*p);
+			continue;
+		}
+
+		// "$${" -> copy as "${"
+		if (p[1] == '$' && p[2] == '{')
+		{
+			scratch_buffer_append("${");
+			p += 2;
+			continue;
+		}
+
+		// $X -> $X
+		if (p[1] != '{')
+		{
+			scratch_buffer_append_char('$');
+			continue;
+		}
+
+		// Actual replacement
+		const char *name = p + 2;
+
+		if (!char_is_letter_(*name))
+		{
+			*problem_ref = "contains '${' without a valid environment variable name";
+			return NULL;
+		}
+
+		const char *end = name;
+
+		// Move forward to find the end
+		while (char_is_alphanum_(*end)) end++;
+
+		if (*end != '}')
+		{
+			*problem_ref = str_printf("contains '${%.*s' without a closing '}'", (int)(end - name), name);
+			return NULL;
+		}
+
+		int len = (int)(end - name);
+		scratch_buffer_push();
+		scratch_buffer_clear();
+		scratch_buffer_append_len(name, len);
+		const char *value = getenv(scratch_buffer_to_string());
+		scratch_buffer_pop();
+
+		if (!value)
+		{
+			*problem_ref = str_printf("uses the undefined environment variable '%.*s'", len, name);
+			return NULL;
+		}
+
+		scratch_buffer_append(value);
+		p = end;
+	}
+
+	return scratch_buffer_copy();
+}
+
+// Expand the string in place.
+static bool expand_env_json_string(JSONObject *string, const char **problem_ref)
+{
+	const char *problem = NULL;
+	const char *expanded = expand_env_string(string->str, &problem);
+	if (expanded) string->str = expanded;
+	if (problem) *problem_ref = problem;
+	return !problem;
+}
+
+/**
+ * Expand environment variables in the strings of a project or target object, which is changed in place.
+ *
+ * @param target the target name, NULL for the project.
+ */
+static bool expand_env_in_object(const char *file, const char *target, JSONObject *json, const char **problem_ref)
+{
+	FOREACH_IDX(i, JSONObject *, member, json->members)
+	{
+		const char *key = json->keys[i];
+		if (str_findlist(key, ELEMENTLEN(env_unexpanded_keys), env_unexpanded_keys) >= 0) continue;
+		const char *problem = NULL;
+		if (member->type == J_STRING)
+		{
+			expand_env_json_string(member, &problem);
+		}
+		else if (member->type == J_ARRAY)
+		{
+			FOREACH(JSONObject *, element, member->elements)
+			{
+				if (element->type != J_STRING) continue;
+				if (!expand_env_json_string(element, &problem)) break;
+			}
+		}
+		if (problem)
+		{
+			*problem_ref = target
+				? str_printf("Error reading %s: '%s' in '%s' %s.", file, key, target, problem)
+				: str_printf("Error reading %s: '%s' %s.", file, key, problem);
+			return false;
+		}
+	}
+	return true;
+}
+
 static void project_add_target(BuildParseContext context, Project *project, BuildTarget *default_target, JSONObject *json,
                                const char *type, TargetType target_type)
 {
@@ -604,6 +959,7 @@ static void project_add_target(BuildParseContext context, Project *project, Buil
 	duplicate_prop(&target->csources);
 	duplicate_prop(&target->cinclude_dirs);
 	duplicate_prop(&target->exec);
+	duplicate_prop(&target->env);
 	duplicate_prop(&target->feature_list);
 	duplicate_prop(&target->sources);
 	duplicate_prop(&target->source_dirs);
@@ -614,6 +970,29 @@ static void project_add_target(BuildParseContext context, Project *project, Buil
 	duplicate_prop(&target->linker_libs);
 	duplicate_prop(&target->link_args);
 
+	BuildParseContext target_context = { context.file, str_printf("%s %s", type, context.target), false };
+	// An undefined variable is only an error if the target is used, so loading the target is skipped.
+	target->env_expand_error = NULL;
+	bool valid_expansion = expand_env_in_object(context.file, context.target, json, &target->env_expand_error);
+	if (!valid_expansion) goto ADD;
+	const char *template_ref = get_optional_string(target_context, json, "template");
+	if (template_ref)
+	{
+		// Target-local dependencies and dependency-search-paths are needed to find the template.
+		// Other target-local settings are intentionally loaded after the template so they override it.
+		const char **default_libdirs = target->libdirs;
+		const char **default_libs = target->libs;
+		APPEND_STRING_LIST(&target->libdirs, "dependency-search-paths");
+		APPEND_STRING_LIST(&target->libs, "dependencies");
+		convert_library_paths_to_plain_library_names(target->libs);
+		const char *manifest_path = NULL;
+		JSONObject *template_json = resolve_template(target, template_ref, &manifest_path);
+		target->libdirs = default_libdirs;
+		target->libs = default_libs;
+		BuildParseContext template_context = { manifest_path, str_printf("template '%s'", template_ref), true };
+		load_into_build_target(template_context, template_json, target);
+	}
+ADD:;
 	vec_add(project->targets, target);
 	target->name = context.target;
 	target->type = target_type;
@@ -625,8 +1004,16 @@ static void project_add_target(BuildParseContext context, Project *project, Buil
 			error_exit("More %s contained more than one target with the name %s. Please make all target names unique.", context.file, target->name);
 		}
 	}
-	context.target = str_printf("%s %s", type, context.target);
-	load_into_build_target(context, json, target);
+	if (valid_expansion) load_into_build_target(target_context, json, target);
+}
+
+static BuildTarget *project_find_target(Project *project, const char *name)
+{
+	FOREACH(BuildTarget *, target, project->targets)
+	{
+		if (str_eq(target->name, name)) return target;
+	}
+	return NULL;
 }
 
 static void project_add_targets(const char *filename, Project *project, JSONObject *project_data)
@@ -634,28 +1021,74 @@ static void project_add_targets(const char *filename, Project *project, JSONObje
 	ASSERT(project_data->type == J_OBJECT);
 
 	BuildTarget default_target = default_build_target;
-	load_into_build_target((BuildParseContext) { filename, NULL }, project_data, &default_target);
+	const char *problem = NULL;
+	if (!expand_env_in_object(filename, NULL, project_data, &problem)) error_exit("%s", problem);
+	load_into_build_target((BuildParseContext) { .file = filename }, project_data, &default_target);
 	JSONObject *targets_json = json_map_get(project_data, "targets");
-	if (!targets_json)
-	{
-		error_exit("No targets found in project.");
-	}
-	if (targets_json->type != J_OBJECT)
-	{
-		error_exit("'targets' did not contain map of targets.");
-	}
+	if (!targets_json) error_exit("No targets found in project.");
+	if (targets_json->type != J_OBJECT) error_exit("'targets' did not contain map of targets.");
 	FOREACH_IDX(i, JSONObject *, object, targets_json->members)
 	{
 		const char *key = targets_json->keys[i];
-		if (object->type != J_OBJECT)
-		{
-			error_exit("Invalid data in target '%s'", key);
-		}
-		BuildParseContext context = { filename, key };
-		int type = get_valid_string_setting(context, object, "type", targets, 0, ELEMENTLEN(targets), "a target type like 'executable' or 'static-lib'");
+		if (object->type != J_OBJECT) error_exit("Invalid data in target '%s'", key);
+		BuildParseContext context = { filename, key, false };
+		int type = get_valid_string_setting(context, object, "type", target_types, 0, ELEMENTLEN(target_types), "a target type like 'executable' or 'static-lib'");
 		if (type < 0) error_exit("Target %s did not contain 'type' key.", key);
 		project_add_target(context, project, &default_target, object, target_desc[type], type);
 	}
+	FOREACH(BuildTarget *, target, project->targets)
+	{
+		FOREACH(const char *, dependency, target->depends_on)
+		{
+			if (!project_find_target(project, dependency))
+			{
+				error_exit("Error reading %s: target '%s' depends on target '%s', which does not exist.", filename, target->name, dependency);
+			}
+		}
+	}
+}
+
+static bool is_listed(const char **list, const char *name)
+{
+	return str_findlist(name, vec_size(list), list) >= 0;
+}
+
+static void add_dependency_order(const char *filename, Project *project, BuildTarget *target, const char ***path_ref, const char ***order_ref)
+{
+	FOREACH(const char *, name, target->depends_on)
+	{
+		if (is_listed(*path_ref, name))
+		{
+			scratch_buffer_clear();
+			FOREACH(const char *, path_name, *path_ref)
+			{
+				scratch_buffer_printf("%s -> ", path_name);
+			}
+			scratch_buffer_append(name);
+			error_exit("Error reading %s: circular 'depends-on': %s.", filename, scratch_buffer_to_string());
+		}
+		if (is_listed(*order_ref, name)) continue;
+		vec_add(*path_ref, name);
+		add_dependency_order(filename, project, project_find_target(project, name), path_ref, order_ref);
+		vec_pop(*path_ref);
+		vec_add(*order_ref, name);
+	}
+}
+
+/**
+ * The targets that must be built before the target, in the order they should be built.
+ * Targets are built in the order they are listed in 'depends-on', after their own 'depends-on' targets,
+ * and each target is only listed once.
+ *
+ * @return the names of the targets, not including the target itself.
+ */
+const char **project_dependency_order(const char *filename, Project *project, BuildTarget *target)
+{
+	const char **path = NULL;
+	const char **order = NULL;
+	vec_add(path, target->name);
+	add_dependency_order(filename, project, target, &path, &order);
+	return order;
 }
 
 
@@ -665,9 +1098,10 @@ static void project_add_targets(const char *filename, Project *project, JSONObje
  *
  * @param project the project to look in.
  * @param optional_target the selected target, may be NULL.
+ * @param compiler_command the command used.
  * @return the target if one is provided, otherwise the default target.
  */
-BuildTarget *project_select_target(const char *filename, Project *project, const char *optional_target)
+BuildTarget *project_select_target(const char *filename, Project *project, const char *optional_target, CompilerCommand compiler_command)
 {
 	if (!vec_size(project->targets))
 	{
@@ -675,20 +1109,56 @@ BuildTarget *project_select_target(const char *filename, Project *project, const
 	}
 	if (!optional_target)
 	{
-		return project->targets[0];
+		BuildTarget *best = NULL;
+		FOREACH(BuildTarget *, target, project->targets)
+		{
+			switch (target->type)
+			{
+				case TARGET_TYPE_BENCHMARK:
+					if (compiler_command == COMMAND_BENCHMARK) return target;
+					if (compiler_command == COMMAND_TEST) continue; // Not compatible
+					break;
+				case TARGET_TYPE_TEST:
+					if (compiler_command == COMMAND_TEST) return target;
+					if (compiler_command == COMMAND_BENCHMARK) continue; // Not compatible
+					break;
+				case TARGET_TYPE_DYNAMIC_LIB:
+				case TARGET_TYPE_STATIC_LIB:
+				case TARGET_TYPE_OBJECT_FILES:
+					if (compiler_command == COMMAND_RUN) continue; // Not compatible
+					return target;
+				case TARGET_TYPE_PREPARE:
+					if (compiler_command == COMMAND_BUILD) break;
+					if (compiler_command == COMMAND_RUN) break; // Can be used but isn't the default
+					continue; // Only compatible with build and dist
+				case TARGET_TYPE_SOURCE_LIB:
+					if (compiler_command == COMMAND_BUILD) return target;
+					continue; // Only compatible with build and dist
+				case TARGET_TYPE_EXECUTABLE:
+					return target;
+			}
+			if (!best) best = target;
+		}
+		return best ? best : project->targets[0];
 	}
-	FOREACH(BuildTarget *, target, project->targets)
-	{
-		if (str_eq(target->name, optional_target)) return target;
-	}
+	BuildTarget *found = project_find_target(project, optional_target);
+	if (found) return found;
 	error_exit("No build target named '%s' was found in %s. Was it misspelled?", optional_target, filename);
 	UNREACHABLE
 }
 
-JSONObject *project_json_load(const char **filename_ref)
+/**
+ * Locate the project file upwards from the working directory, change to its directory and parse it.
+ *
+ * @return the project, or NULL with the reason in problem_ref.
+ */
+static JSONObject *project_json_try_load(const char **filename_ref, const char **problem_ref)
 {
-	// Locate the project.json
-	file_find_top_dir();
+	if (!file_find_top_dir())
+	{
+		*problem_ref = str_printf("The root build directory containing %s could not be found. Did you use the correct directory?", PROJECT_JSON);
+		return NULL;
+	}
 	const char *filename = *filename_ref = file_exists(PROJECT_JSON5) ? PROJECT_JSON5 : PROJECT_JSON;
 
 	size_t size;
@@ -700,14 +1170,40 @@ JSONObject *project_json_load(const char **filename_ref)
 
 	if (parser.error_message)
 	{
-		error_exit("Error on line %d reading '%s':'%s'", parser.line, filename, parser.error_message);
+		*problem_ref = str_printf("Error on line %d reading '%s':'%s'", parser.line, filename, parser.error_message);
+		return NULL;
 	}
 	if (!json || json->type != J_OBJECT)
 	{
-		error_exit("Expected a map of targets in '%s'.", filename);
+		*problem_ref = str_printf("Expected a map of targets in '%s'.", filename);
+		return NULL;
 	}
-
 	return json;
+}
+
+JSONObject *project_json_load(const char **filename_ref)
+{
+	const char *problem = NULL;
+	JSONObject *json = project_json_try_load(filename_ref, &problem);
+	if (!json) error_exit("%s", problem);
+	return json;
+}
+
+/**
+ * Check whether the project containing the working directory has a target with the name.
+ * The working directory is left unchanged, and a missing project or one that does not parse has no targets.
+ */
+bool project_has_target(const char *name)
+{
+	char cwd[PATH_MAX + 1];
+	if (!getcwd(cwd, PATH_MAX)) error_exit("Failed to store path.");
+	const char *filename;
+	const char *problem;
+	JSONObject *json = project_json_try_load(&filename, &problem);
+	JSONObject *targets = json ? json_map_get(json, "targets") : NULL;
+	bool found = targets && targets->type == J_OBJECT && str_findlist(name, vec_size(targets->keys), targets->keys) >= 0;
+	if (!dir_change(cwd)) error_exit("Failed to return to the directory '%s'.", cwd);
+	return found;
 }
 
 Project *project_load(const char **filename_ref)

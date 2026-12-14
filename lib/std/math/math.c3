@@ -6,7 +6,7 @@ import std::math::complex;
 import std::math::matrix;
 import std::math::quaternion;
 
-attrdef @MathLibc(name) = @cname(name), @link(env::POSIX, "m");
+attrmacro @MathLibc(name) = @cname(name), @link(env::POSIX, "m");
 
 const E = 2.718281828459045235360287471352662497757247093699959574966967627724076630353547594571382178525166427427466;
 const LOG2E = 1.44269504088896340735992468100189214; // log2(e)
@@ -70,7 +70,7 @@ enum RoundingMode : int
 	TOWARD_NEG_INFINITY
 }
 
-faultdef OVERFLOW, MATRIX_INVERSE_DOESNT_EXIST, NO_INTERSECTION;
+excuse { OVERFLOW, MATRIX_INVERSE_DOESNT_EXIST, NO_INTERSECTION }
 
 <*
  @require values::@is_promotable_to_floatlike(degrees) : `The input must be a numerical value or numerical vector`
@@ -129,16 +129,21 @@ macro bool is_approx_rel(x, y, eps)
 }
 
 <*
- @require @kindof(x).is_int() : `The input must be an integer`
+ Return -1, 0 or 1 depending on the sign of x. For floats, ±0 and NaN are returned unchanged.
+
+ @require [x] values::@is_int(x) || values::@is_float(x) : `The input must be an integer or floating point value`
 *>
 macro sign(x)
 {
 	var $Type = $Typeof(x);
-	$if $Type::kind == UNSIGNED_INT:
-		return ($Type)(x > 0);
-	$else
-		return ($Type)(x > 0) - ($Type)(x < 0);
-	$endif
+	$switch $Type::kind:
+		$case UNSIGNED_INT:
+			return ($Type)(x > 0);
+		$case FLOAT:
+			return $$abs(x) > 0 ? $$copysign(($Type)1, x) : x;
+		$default:
+			return ($Type)(x > 0) - ($Type)(x < 0);
+	$endswitch
 }
 
 <*
@@ -349,11 +354,23 @@ macro exp(x) => $$exp(values::promote_int(x));
 macro exp2(x) => $$exp2(values::promote_int(x));
 
 <*
+ @require [x] values::@is_promotable_to_float(x) : `The input must be a number`
+*>
+macro scalbn(x, int n)
+{
+	$if $Typeof(x) == float:
+		return _scalbnf(x, n);
+	$else
+		return _scalbn(x, n);
+	$endif
+}
+
+<*
  @require values::@is_promotable_to_floatlike(x) : `The input must be a number value or float vector`
 *>
 macro exp10(x)
 {
-	$if env::POSIX:
+	$if env::POSIX && !env::ANDROID: // Bionic's libm has no exp10.
 		return $$exp10(values::promote_int(x));
 	$else
 		var val = values::promote_int(x);
@@ -873,10 +890,12 @@ macro @next_power_of_2($x)
 	return $v + 1;
 }
 
-
 macro uint double.high_word(double d) => (uint)(bitcast(d, ulong) >> 32);
 macro uint double.low_word(double d) => (uint)bitcast(d, ulong);
-macro uint float.word(float d) => bitcast(d, uint);
+macro bool double.is_inf(double d) => d.high_word() & 0x7FFFFFFF == 0x7FF00000 && !d.low_word();
+
+macro uint float.word(float f) => bitcast(f, uint);
+macro bool float.is_inf(float f) => f.word() & 0x7FFFFFFF == 0x7F800000;
 
 macro void double.set_high_word(double* d, uint u)
 {
@@ -894,25 +913,26 @@ macro void double.set_low_word(double* d, uint u)
 
 macro void float.set_word(float* f, uint u) => *f = bitcast(u, float);
 
-macro double scalbn(double x, int n) => _scalbn(x, n);
+
 
 extern fn double _atan(double x) @MathLibc("atan");
 extern fn float _atanf(float x) @MathLibc("atanf");
 extern fn double _atan2(double, double) @MathLibc("atan2");
 extern fn float _atan2f(float, float) @MathLibc("atan2f");
 
-extern fn void _sincos(double, double*, double*) @MathLibc("__sincos") @if(env::DARWIN);
-extern fn void _sincosf(float, float*, float*) @MathLibc("__sincosf") @if(env::DARWIN);
+extern fn void _sincos(double, double*, double*) @MathLibc("__sincos") @feat(DARWIN);
+extern fn void _sincosf(float, float*, float*) @MathLibc("__sincosf") @feat(DARWIN);
 
-extern fn void _sincos(double, double*, double*) @MathLibc("sincos") @if(!env::DARWIN && !env::WIN32);
-extern fn void _sincosf(float, float*, float*) @MathLibc("sincosf") @if(!env::DARWIN && !env::WIN32);
+extern fn void _sincos(double, double*, double*) @MathLibc("sincos") @feat(!DARWIN) @feat(!WIN32);
+extern fn void _sincosf(float, float*, float*) @MathLibc("sincosf") @feat(!DARWIN) @feat(!WIN32);
 
-fn void _sincos(double a, double* s, double* c) @cname("sincos") @if(env::WIN32) { *s = sin(a); *c = cos(a); }
-fn void _sincosf(float a, float* s, float* c) @cname("sincosf") @if(env::WIN32)  { *s = sin(a); *c = cos(a); }
+fn void _sincos(double a, double* s, double* c) @cname("sincos") @feat(WIN32) { *s = sin(a); *c = cos(a); }
+fn void _sincosf(float a, float* s, float* c) @cname("sincosf") @feat(WIN32)  { *s = sin(a); *c = cos(a); }
 
 extern fn double _tan(double x) @MathLibc("tan");
 extern fn float _tanf(float x) @MathLibc("tanf");
 extern fn double _scalbn(double x, int n) @MathLibc("scalbn");
+extern fn float _scalbnf(float x, int n) @MathLibc("scalbnf");
 extern fn double _acos(double x) @MathLibc("acos");
 extern fn double _asin(double x) @MathLibc("asin");
 extern fn double _acosh(double x) @MathLibc("acosh");
@@ -928,7 +948,7 @@ extern fn double _erf(double x) @MathLibc("erf");
 extern fn double _lgamma(double x) @MathLibc("lgamma");
 extern fn double _tgamma(double x) @MathLibc("tgamma");
 
-extern fn float _erff(float x) @MathLibc("erf");
+extern fn float _erff(float x) @MathLibc("erff");
 extern fn float _lgammaf(float x) @MathLibc("lgammaf");
 extern fn float _tgammaf(float x) @MathLibc("tgammaf");
 
@@ -1012,7 +1032,7 @@ macro overflow_mul_helper(x, y) @local
  @require values::@is_flat_intlike(a) &&& values::@is_flat_intlike(b) : "a and b must both be integer or integer vector based"
  @require $defined(*out) &&& @typematch(*out, a) : "out must be a pointer of the same type as a and b"
 *>
-macro bool overflow_add(a, b, out) => $$overflow_add(a, b, out);
+macro overflow_add(a, b, out) => $$overflow_add(a, b, out);
 
 <*
  @param [&out] out : "Where the result of the subtraction is stored"
@@ -1021,7 +1041,7 @@ macro bool overflow_add(a, b, out) => $$overflow_add(a, b, out);
  @require values::@is_flat_intlike(a) &&& values::@is_flat_intlike(b) : "a and b must both be integer or integer vector based"
  @require $defined(*out) &&& @typematch(*out, a) : "out must be a pointer of the same type as a and b"
 *>
-macro bool overflow_sub(a, b, out) => $$overflow_sub(a, b, out);
+macro overflow_sub(a, b, out) => $$overflow_sub(a, b, out);
 
 <*
  @param [&out] out : "Where the result of the multiplication is stored"
@@ -1089,6 +1109,29 @@ macro gcd(...)
 	return result;
 }
 
+<*
+ Linearly interpolate between `x` and `y`: `amount` 0 gives `x` and 1 gives `y`.
+*>
+macro lerp(x, y, amount) => x + (y - x) * amount;
+
+<*
+ Return the interpolation amount that produces `value` between `x` and `y`.
+
+ This is the inverse of `lerp` and does not clamp its result.
+
+ @require x != y : "The interpolation range must not be empty"
+ @require [x] values::@is_floatlike(x) : "The value must be a floating point scalar or vector"
+ @require [y] values::@is_floatlike(y) : "The value must be a floating point scalar or vector"
+ @require [value] values::@is_floatlike(value) : "The value must be a floating point scalar or vector"
+ @require [y] $defined(y - x) : "`y - x` must be well defined"
+ @require [value] $defined(value - x) : "`value - x` must be well defined"
+ @require [x] $defined((x - y) / (value - x)) : "The types don't properly match."
+*>
+macro inverse_lerp(x, y, value)
+{
+	return (value - x) / (y - x);
+}
+
 module std::math @private;
 
 <*
@@ -1112,9 +1155,6 @@ macro _gcd(a, b)
 	}
 	return aa;
 }
-
-macro lerp(x, y, amount) => x + (y - x) * amount;
-
 
 macro mul_div_helper(val, mul, div)
 {

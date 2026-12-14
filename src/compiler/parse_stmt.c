@@ -180,7 +180,7 @@ static inline bool parse_asm_offset(ParseContext *c, ExprAsmArg *asm_arg)
 		PRINT_ERROR_HERE("The value is too high for an offset.");
 		return false;
 	}
-	asm_arg->offset = i.i.low;
+	asm_arg->offset = (int64_t)i.i.low;
 	return true;
 }
 
@@ -433,8 +433,41 @@ static inline Ast *parse_asm_stmt(ParseContext *c)
 	return asm_stmt;
 }
 
+static inline bool read_asm_attributes(ParseContext *c, bool* is_volatile_ref, bool *is_aligned_ref, bool after_start)
+{
+	bool is_volatile = true;
+	bool is_aligned = false;
+	while (tok_is(c, TOKEN_AT_IDENT))
+	{
+		const char *kw = symstr(c);
+		if (kw == kw_at_pure)
+		{
+			if (!is_volatile) RETURN_PRINT_ERROR_HERE("'@pure' should only appear once.");
+			is_volatile = false;
+		}
+		else if (kw == kw_at_align)
+		{
+			if (is_aligned) RETURN_PRINT_ERROR_HERE("'@align' should only appear once.");
+			is_aligned = true;
+		}
+		else
+		{
+			RETURN_PRINT_ERROR_HERE("Only '@pure' and '@align' attributes are allowed.");
+		}
+		advance_and_verify(c, TOKEN_AT_IDENT);
+		if (!tok_is(c, TOKEN_AT_IDENT))
+		{
+			if (after_start && !tok_is(c, TOKEN_LBRACE)) RETURN_PRINT_ERROR_HERE("Expected '{' after the attribute.");
+			break;
+		}
+	}
+	*is_volatile_ref = is_volatile;
+	*is_aligned_ref = is_aligned;
+	return true;
+}
+
 /**
- * asm ::= 'asm' @pure? '{' asm_stmt* '}' | 'asm' '(' string ')'
+ * asm ::= 'asm' @pure? @inline? '{' asm_stmt* '}' | 'asm' '(' string ')' @pure? @inline?
  * @param c
  * @return
  */
@@ -442,24 +475,9 @@ static inline Ast* parse_asm_block_stmt(ParseContext *c)
 {
 	Ast *ast = new_ast_loc(AST_ASM_BLOCK_STMT, c->span);
 	advance_and_verify(c, TOKEN_ASM);
-	bool is_volatile = true;
-	if (tok_is(c, TOKEN_AT_IDENT))
-	{
-		if (symstr(c) == kw_at_pure)
-		{
-			is_volatile = false;
-		}
-		else
-		{
-			PRINT_ERROR_HERE("Only the '@pure' attribute is allowed.");
-			return poisoned_ast;
-		}
-		advance_and_verify(c, TOKEN_AT_IDENT);
-		if (!tok_is(c, TOKEN_LBRACE))
-		{
-			PRINT_ERROR_HERE("Expected '{' after the attribute.");
-		}
-	}
+	bool is_volatile = false;
+	bool is_aligned = false;
+	if (!read_asm_attributes(c, &is_volatile, &is_aligned, true)) return poisoned_ast;
 	if (try_consume(c, TOKEN_LBRACE))
 	{
 		AsmInlineBlock *block = CALLOCS(AsmInlineBlock);
@@ -472,26 +490,16 @@ static inline Ast* parse_asm_block_stmt(ParseContext *c)
 		}
 		ast->asm_block_stmt.block = block;
 		ast->asm_block_stmt.is_volatile = is_volatile;
+		ast->asm_block_stmt.is_aligned = is_aligned;
 		return ast;
 	}
 	ast->asm_block_stmt.is_string = true;
 	CONSUME_OR_RET(TOKEN_LPAREN, poisoned_ast);
 	ASSIGN_EXPRID_OR_RET(ast->asm_block_stmt.asm_string, parse_expr(c), poisoned_ast);
 	CONSUME_OR_RET(TOKEN_RPAREN, poisoned_ast);
-	if (tok_is(c, TOKEN_AT_IDENT))
-	{
-		if (symstr(c) == kw_at_pure)
-		{
-			is_volatile = false;
-		}
-		else
-		{
-			PRINT_ERROR_HERE("Only the '@pure' attribute is allowed.");
-			return poisoned_ast;
-		}
-		advance_and_verify(c, TOKEN_AT_IDENT);
-	}
+	if (!read_asm_attributes(c, &is_volatile, &is_aligned, false)) return poisoned_ast;
 	ast->asm_block_stmt.is_volatile = is_volatile;
+	ast->asm_block_stmt.is_aligned = is_aligned;
 	RANGE_EXTEND_PREV(ast);
 	CONSUME_EOS_OR_RET(poisoned_ast);
 	return ast;
@@ -679,12 +687,13 @@ static inline Ast* parse_if_stmt(ParseContext *c)
  * 	| CAST type ':' case_stmts
  * 	;
  */
-static inline Ast *parse_case_stmt(ParseContext *c, TokenType case_type, TokenType default_type)
+static inline Ast *parse_case_stmt(ParseContext *c, TokenType case_type, TokenType default_type, int index)
 {
 	Ast *ast = NEW_AST_TOKEN(AST_CASE_STMT);
 	advance(c);
 	ASSIGN_EXPR_OR_RET(Expr *expr, parse_expr(c), poisoned_ast);
 	ast->case_stmt.expr = exprid(expr);
+	ast->case_stmt.index = index;
 	// Change type -> type.typeid
 	if (expr->expr_kind == EXPR_TYPEINFO)
 	{
@@ -721,9 +730,10 @@ static inline Ast *parse_case_stmt(ParseContext *c, TokenType case_type, TokenTy
  * default_stmt
  *  : DEFAULT ':' case_stmts
  */
-static inline Ast *parse_default_stmt(ParseContext *c, TokenType case_type, TokenType default_type)
+static inline Ast *parse_default_stmt(ParseContext *c, TokenType case_type, TokenType default_type, int index)
 {
 	Ast *ast = NEW_AST_TOKEN(AST_DEFAULT_STMT);
+	ast->case_stmt.index = index;
 	advance(c);
 	TRY_CONSUME_OR_RET(TOKEN_COLON, "Expected ':' after 'default'.", poisoned_ast);
 	uint32_t row = c->span.row;
@@ -744,17 +754,18 @@ static inline Ast *parse_default_stmt(ParseContext *c, TokenType case_type, Toke
 bool parse_switch_body(ParseContext *c, Ast ***cases, TokenType case_type, TokenType default_type)
 {
 	CONSUME_OR_RET(TOKEN_LBRACE, false);
+	int index = 0;
 	while (!try_consume(c, TOKEN_RBRACE))
 	{
 		Ast *result;
 		TokenType tok = c->tok;
 		if (tok == case_type)
 		{
-			ASSIGN_AST_OR_RET(result, parse_case_stmt(c, case_type, default_type), false);
+			ASSIGN_AST_OR_RET(result, parse_case_stmt(c, case_type, default_type, index), false);
 		}
 		else if (tok == default_type)
 		{
-			ASSIGN_AST_OR_RET(result, parse_default_stmt(c, case_type, default_type), false);
+			ASSIGN_AST_OR_RET(result, parse_default_stmt(c, case_type, default_type, index), false);
 		}
 		else
 		{
@@ -762,6 +773,7 @@ bool parse_switch_body(ParseContext *c, Ast ***cases, TokenType case_type, Token
 			return false;
 		}
 		vec_add((*cases), result);
+		index++;
 	}
 	return true;
 }
@@ -864,23 +876,23 @@ static inline bool parse_foreach_var(ParseContext *c, Ast *foreach)
 	TypeInfo *type = NULL;
 
 	// If we don't get foreach (foo ... or foreach (*foo ... then a type is expected.
-	if (!tok_is(c, TOKEN_IDENT) && !tok_is(c, TOKEN_AMP))
+	bool is_by_ref = try_consume(c, TOKEN_AMP);
+	ASSIGN_EXPR_OR_RET(Expr *expr, parse_type_or_identifier(c), false);
+	Decl *var;
+	if (expr->expr_kind == EXPR_TYPEINFO)
 	{
-		ASSIGN_TYPE_OR_RET(type, parse_optional_type(c), false);
-
-		// Add the optional to the type for nicer error reporting.
-		RANGE_EXTEND_PREV(type);
+		if (is_by_ref) RETURN_PRINT_ERROR_AT(false, expr, "Expected an identifier after '&'.");
+		type = expr->type_expr;
+		is_by_ref = try_consume(c, TOKEN_AMP);
+		var = decl_new_var_loc(symstr(c), &c->span, type, VARDECL_LOCAL);
+		if (!try_consume(c, TOKEN_IDENT)) RETURN_PRINT_ERROR_HERE("Expected an identifier after the type.");
 	}
-	if (try_consume(c, TOKEN_AMP))
+	else
 	{
-		foreach->foreach_stmt.value_by_ref = true;
+		if (!expr_is_plain_identifier(expr)) RETURN_PRINT_ERROR_AT(false, expr, "Expected a plain identifier after '&'.");
+		var = decl_new_var(expr->unresolved_ident_expr.ident, expr->loc, NULL, VARDECL_LOCAL);
 	}
-	Decl *var = decl_new_var_loc(symstr(c), &c->span, type, VARDECL_LOCAL);
-	if (!try_consume(c, TOKEN_IDENT))
-	{
-		if (type) RETURN_PRINT_ERROR_HERE("Expected an identifier after the type.");
-		RETURN_PRINT_ERROR_HERE("Expected an identifier or type.");
-	}
+	if (is_by_ref) foreach->foreach_stmt.value_by_ref = true;
 	foreach->foreach_stmt.variable = declid(var);
 	return true;
 }
@@ -892,7 +904,7 @@ static inline Ast* parse_foreach_stmt(ParseContext *c)
 {
 	Ast *ast = NEW_AST_TOKEN(AST_FOREACH_STMT);
 
-	if (!((ast->foreach_stmt.is_reverse = try_consume(c, TOKEN_FOREACH_R))))
+	if (!((ast->foreach_stmt.is_reverse = try_consume(c, TOKEN_FOREACH_R)))) // NOLINT
 	{
 		advance_and_verify(c, TOKEN_FOREACH);
 	}
@@ -1227,11 +1239,11 @@ static inline Ast* parse_ct_switch_stmt(ParseContext *c)
 		TokenType tok = c->tok;
 		if (tok == TOKEN_CT_CASE)
 		{
-			ASSIGN_AST_OR_RET(result, parse_case_stmt(c, TOKEN_CT_CASE, TOKEN_CT_DEFAULT), poisoned_ast);
+			ASSIGN_AST_OR_RET(result, parse_case_stmt(c, TOKEN_CT_CASE, TOKEN_CT_DEFAULT, 0), poisoned_ast);
 		}
 		else if (tok == TOKEN_CT_DEFAULT)
 		{
-			ASSIGN_AST_OR_RET(result, parse_default_stmt(c, TOKEN_CT_CASE, TOKEN_CT_DEFAULT), poisoned_ast);
+			ASSIGN_AST_OR_RET(result, parse_default_stmt(c, TOKEN_CT_CASE, TOKEN_CT_DEFAULT, 0), poisoned_ast);
 		}
 		else
 		{
@@ -1255,7 +1267,7 @@ static inline Ast *consume_eos(ParseContext *c, Ast *ast)
 	return ast;
 }
 /**
- * assert_stmt ::= ASSERT '(' assert_expr (',' expr)? ')' ';'
+ * assert_stmt ::= ASSERT '(' expr (',' expr)* ','? ')' ';'
  */
 static inline Ast *parse_assert_stmt(ParseContext *c)
 {
@@ -1264,12 +1276,13 @@ static inline Ast *parse_assert_stmt(ParseContext *c)
 	TRY_CONSUME_OR_RET(TOKEN_LPAREN, "'assert' needs a '(' here, did you forget it?", poisoned_ast);
 	ASSIGN_EXPRID_OR_RET(ast->assert_stmt.expr, parse_expr(c), poisoned_ast);
 
-	if (try_consume(c, TOKEN_COMMA))
+	if (try_consume(c, TOKEN_COMMA) && !tok_is(c, TOKEN_RPAREN))
 	{
 		Expr **args = NULL;
 		ASSIGN_EXPRID_OR_RET(ast->assert_stmt.message, parse_constant_expr(c), poisoned_ast);
 		while (try_consume(c, TOKEN_COMMA))
 		{
+			if (tok_is(c, TOKEN_RPAREN)) break;
 			ASSIGN_EXPR_OR_RET(Expr *expr, parse_expr(c), poisoned_ast);
 			vec_add(args, expr);
 		}
@@ -1415,6 +1428,7 @@ Ast *parse_stmt(ParseContext *c)
 		case TOKEN_CT_DEFINED:
 		case TOKEN_CT_EMBED:
 		case TOKEN_CT_EVAL:
+		case TOKEN_CT_FEAT:
 		case TOKEN_CT_FEATURE:
 		case TOKEN_CT_IDENT:
 		case TOKEN_CT_OR:
@@ -1446,12 +1460,14 @@ Ast *parse_stmt(ParseContext *c)
 		case TOKEN_AND:
 		case TOKEN_ARROW:
 		case TOKEN_ATTRDEF:
+		case TOKEN_ATTRMACRO:
 		case TOKEN_BANGBANG:
 		case TOKEN_BITSTRUCT:
 		case TOKEN_BIT_AND_ASSIGN:
 		case TOKEN_BIT_OR_ASSIGN:
 		case TOKEN_BIT_XOR_ASSIGN:
 		case TOKEN_CONSTDEF:
+		case TOKEN_CONSTSET:
 		case TOKEN_COLON:
 		case TOKEN_COMMA:
 		case TOKEN_CT_CASE:
@@ -1526,6 +1542,9 @@ Ast *parse_stmt(ParseContext *c)
 			PRINT_ERROR_HERE("'%s' can only be used when unwrapping an optional, did you mean '%s?'?", token_type_to_string(c->tok), token_type_to_string(c->tok));
 			advance(c);
 			return poisoned_ast;
+		case TOKEN_CT_FEATDEF:
+			PRINT_ERROR_HERE("$featdef is only valid at the top level.");
+			return poisoned_ast;
 		case TOKEN_EOS:
 		{
 			Ast *nop = ast_new_curr(c, AST_NOP_STMT);
@@ -1566,42 +1585,63 @@ Ast* parse_compound_stmt(ParseContext *c)
 		ASSIGN_AST_OR_RET(Ast *stmt, parse_stmt(c), poisoned_ast);
 		ast_append(&next, stmt);
 	}
+	ast->compound_stmt.end_loc = make_loc(c->prev_span);
 	RANGE_EXTEND_PREV(ast);
 	return ast;
 }
 
-Ast *parse_short_body(ParseContext *c, TypeInfoId return_type, bool is_regular_fn)
+/*
+ * We're parsing "=> bar();" in the case of a "lambda" but also in case we have the short form
+ * starting with a macro with a body, so "=> @pool() {", we should avoid parsing the ";"
+ * In the lambda case that's part of the expression EOS, in the other case we're simply removing it.
+ */
+Ast *parse_short_body(ParseContext *c, Decl *func_or_macro, bool is_lambda)
 {
+	// Advance past the =>
 	advance(c);
+
+	// We create the synthetic compound stmt
 	Ast *ast = ast_new_curr(c, AST_COMPOUND_STMT);
 	AstId *next = &ast->compound_stmt.first_stmt;
 
+	// Create a return and append it.
 	Ast *ret = ast_new_curr(c, AST_RETURN_STMT);
 	ast_append(&next, ret);
-	TypeInfo *rtype = return_type ? type_infoptr(return_type) : NULL;
-	bool is_void_return = rtype && rtype->resolve_status == RESOLVE_DONE && rtype->type->type_kind == TYPE_VOID;
+
+	// Let's grab the rtype to figure out whether it's a plain `void`
+	TypeInfo *rtype = type_infoptrzero(func_or_macro->func_decl.signature.rtype);
+	bool is_void_return = rtype && rtype->resolve_status == RESOLVE_DONE && type_is_void(rtype->type);
+
+	// Parse the expression inside.
 	ASSIGN_EXPR_OR_RET(Expr *expr, parse_expr(c), poisoned_ast);
+
+	// Copy the return location to the expression.
 	ret->loc = expr->loc;
+
+	// If we have "@pool() { }", then we parse this in a special way
+	// and discard the `;`
 	if (expr->expr_kind == EXPR_CALL && expr->call_expr.macro_body)
 	{
 		ret->ast_kind = AST_EXPR_STMT;
 		ret->expr_stmt = expr;
-		is_regular_fn = false;
 		expr->call_expr.is_outer_call = true;
-		goto END;
+		return ast;
 	}
+
+	// If it's not a lambda, consume the `;`
+	if (!is_lambda) CONSUME_EOS_OR_RET(poisoned_ast);
+
+	// In the case of void return, we can optimize
+	// it by not having a return.
 	if (is_void_return)
 	{
 		ret->ast_kind = AST_EXPR_STMT;
 		ret->expr_stmt = expr;
-		goto END;
 	}
-	ret->return_stmt.expr = expr;
-END:;
-
-	if (is_regular_fn)
+	else
 	{
-		CONSUME_EOS_OR_RET(poisoned_ast);
+		// Assign the expression to the return.
+		ret->return_stmt.expr = expr;
 	}
 	return ast;
 }

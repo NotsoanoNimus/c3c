@@ -1,4 +1,4 @@
-module std::os::posix @if(env::POSIX);
+module std::os::posix @feat(POSIX);
 import std::thread;
 import libc;
 
@@ -90,16 +90,16 @@ extern fn void pthread_cleanup_push(PosixThreadFn routine, void* routine_arg);
 
 extern fn int sched_yield();
 
-struct Pthread_sched_param { int sched_priority;  char[4] __opaque @if(env::DARWIN); }
+struct Pthread_sched_param { int sched_priority;  char[4] __opaque @feat(DARWIN); }
 
-module std::thread::os @if(env::LINUX || env::ANDROID);
+module std::thread::os @feat(LINUX, ANDROID);
 
 extern fn CInt sem_init(Sem_t* sem, CInt pshared, CUInt value);
 extern fn CInt sem_wait(Sem_t* sem);
 extern fn CInt sem_post(Sem_t* sem);
 extern fn CInt sem_destroy(Sem_t* sem);
 
-module std::thread::os @if(env::POSIX && !env::LINUX && !env::NETBSD);
+module std::thread::os @feat(POSIX) @feat(!LINUX) @feat(!NETBSD) @feat(!ANDROID);
 typedef Pthread_attr_t = ulong[8];
 typedef Pthread_cond_t = ulong[6];
 typedef Pthread_condattr_t = ulong[8];
@@ -110,29 +110,81 @@ typedef Pthread_once_t = ulong[2];
 typedef Pthread_rwlock_t = ulong[25];
 typedef Pthread_rwlockattr_t = ulong[3];
 
-union Sem_t @if (env::ANDROID)
+module std::thread::os @feat(ANDROID);
+
+// Bionic LP64 sizes, bits/pthread_types.h.
+typedef Pthread_attr_t = ulong[7]; // 56
+typedef Pthread_cond_t = CInt[12]; // 48
+typedef Pthread_condattr_t = long;
+typedef Pthread_key_t = CInt;
+typedef Pthread_mutex_t = CInt[10]; // 40
+typedef Pthread_mutexattr_t = long;
+typedef Pthread_once_t = CInt;
+typedef Pthread_rwlock_t = CInt[14]; // 56
+typedef Pthread_rwlockattr_t = long;
+
+union Sem_t
 {
 	CUInt[4] __private;
 }
 
-module std::thread::os @if(env::LINUX);
-typedef Pthread_attr_t = ulong[7]; // 24 on 32bit
-typedef Pthread_cond_t = ulong[6];
-typedef Pthread_condattr_t = uint;
-typedef Pthread_key_t = uint;
-typedef Pthread_mutex_t = ulong[5]; // 24 on 32 bit
-typedef Pthread_mutexattr_t = uint;
-typedef Pthread_once_t = int;
-typedef Pthread_rwlock_t = ulong[7]; // 32 on 3bit
-typedef Pthread_rwlockattr_t = uint;
+module std::thread::os @feat(LINUX);
 
-union Sem_t @if (env::LINUX)
+// The pthread types are sized from the libc headers:
+//   glibc: sysdeps/<arch>/nptl/bits/pthreadtypes-arch.h
+//   musl:  include/alltypes.h.in
+// Where glibc and musl disagree, the larger size is used so that the type is
+// never smaller than the libc expects. The alignment follows glibc.
+//
+//          mutex  attr  mutexattr  condattr  cond  rwlock  rwlockattr  key  once
+// aarch64     48    64          8         8    48      56           8    4     4
+// x86_64      40    56          4         4    48      56           8    4     4
+// riscv64     40    56          4         4    48      56           8    4     4
+// riscv32     32    36          4         4    48      48           8    4     4
+// i386        24    36          4         4    48      32           8    4     4
+
+typedef Pthread_cond_t = ulong[6]; // 48
+typedef Pthread_key_t = uint; // 4
+typedef Pthread_once_t = int; // 4
+union Sem_t
 {
 	char[32] __size;
 	CLong __align;
 }
 
-module std::thread::os @if(env::NETBSD);
+module std::thread::os @feat(LINUX) @feat(AARCH64);
+typedef Pthread_attr_t = ulong[8]; // 64
+typedef Pthread_condattr_t = uint[2]; // 8
+typedef Pthread_mutex_t = ulong[6]; // 48
+typedef Pthread_mutexattr_t = uint[2]; // 8
+typedef Pthread_rwlock_t = ulong[7]; // 56
+typedef Pthread_rwlockattr_t = ulong; // 8
+
+module std::thread::os @feat(LINUX) @feat(ARCH_64_BIT & !AARCH64);
+typedef Pthread_attr_t = ulong[7]; // 56
+typedef Pthread_condattr_t = uint; // 4
+typedef Pthread_mutex_t = ulong[5]; // 40
+typedef Pthread_mutexattr_t = uint; // 4
+typedef Pthread_rwlock_t = ulong[7]; // 56
+typedef Pthread_rwlockattr_t = ulong; // 8
+
+module std::thread::os @feat(LINUX) @feat(RISCV32);
+typedef Pthread_attr_t = uint[9]; // 36
+typedef Pthread_condattr_t = uint; // 4
+typedef Pthread_mutex_t = uint[8]; // 32
+typedef Pthread_mutexattr_t = uint; // 4
+typedef Pthread_rwlock_t = uint[12]; // 48
+typedef Pthread_rwlockattr_t = uint[2]; // 8
+
+module std::thread::os @feat(LINUX) @feat(ARCH_32_BIT & !RISCV32);
+typedef Pthread_attr_t = uint[9]; // 36
+typedef Pthread_condattr_t = uint; // 4
+typedef Pthread_mutex_t = uint[6]; // 24
+typedef Pthread_mutexattr_t = uint; // 4
+typedef Pthread_rwlock_t = uint[8]; // 32
+typedef Pthread_rwlockattr_t = uint[2]; // 8
+
+module std::thread::os @feat(NETBSD);
 typedef Pthread_attr_t = ulong[2];
 typedef Pthread_cond_t = ulong[5];
 typedef Pthread_condattr_t = ulong[2];
@@ -141,7 +193,7 @@ typedef Pthread_mutexattr_t = ulong[2];
 typedef Pthread_rwlock_t = ulong[8];
 typedef Pthread_rwlockattr_t = ulong[2];
 
-typedef Pthread_mutex_t @if(env::X86_64)= ulong[6];
-typedef Pthread_once_t @if(env::X86_64) = ulong[7];
-typedef Pthread_mutex_t @if(!env::X86_64) = ulong[5];
-typedef Pthread_once_t @if(!env::X86_64) = ulong[6];
+typedef Pthread_mutex_t @feat(X86_64) = ulong[6];
+typedef Pthread_once_t @feat(X86_64) = ulong[7];
+typedef Pthread_mutex_t @feat(!X86_64) = ulong[5];
+typedef Pthread_once_t @feat(!X86_64) = ulong[6];

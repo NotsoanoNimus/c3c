@@ -7,7 +7,7 @@
 module std::crypto::entropy;
 import libc;
 
-faultdef SECURE_RANDOM_UNAVAILABLE;
+excuse SECURE_RANDOM_UNAVAILABLE;
 
 <*
  Returns cryptographically secure random bytes. Fails if it is unavailable.
@@ -24,18 +24,24 @@ fn void? fill(char[] buffer, bool timeout = false)
 	$switch:
 		$case env::LINUX:
 		$case env::ANDROID:
-		$case env::FREEBSD:
-		$case env::NETBSD:
 		$case env::EMSCRIPTEN:
 			$if (@in(env::ARCH_TYPE, ARM, ARMB, AARCH64, X86, X86_64)):
+				// The raw syscall returns -errno.
 				sz result = (sz)$$syscall(entropy_syscall_id(), (uptr)buffer.ptr, (uptr)buffer.len, 0);
-				if (result < 0 && result != Errno.EINTR) return SECURE_RANDOM_UNAVAILABLE~;   /* it's possible for signal handlers to interrupt this call */
+				// getrandom needs Linux 3.17.
+				if (result == -Errno.ENOSYS) return unix_fallback(buffer, timeout);
+				if (result < 0)
+				{
+					// It's possible for signal handlers to interrupt this call.
+					if (result != -Errno.EINTR) return SECURE_RANDOM_UNAVAILABLE~;
+					result = 0;
+				}
 				for (sz prevent_block = 0; result < buffer.len && (!timeout || prevent_block < 1_000); prevent_block++)
 				{
 					sz more = (sz)$$syscall(entropy_syscall_id(), (uptr)(&buffer[result]), (uptr)(buffer.len - result), 0);
 					if (more < 0)
 					{
-						if (more != Errno.EINTR) return SECURE_RANDOM_UNAVAILABLE~;
+						if (more != -Errno.EINTR) return SECURE_RANDOM_UNAVAILABLE~;
 						continue;
 					}
 					result += more;
@@ -44,6 +50,9 @@ fn void? fill(char[] buffer, bool timeout = false)
 			$else
 				return unix_fallback(buffer, timeout);
 			$endif
+		// Their raw syscalls report errors through the carry flag, which $$syscall can't see.
+		$case env::FREEBSD:
+		$case env::NETBSD:
 		$case env::OPENBSD:
 		$case env::DARWIN:
 			arc4random_buf((void*)buffer.ptr, buffer.len);
@@ -76,7 +85,7 @@ fn char[]? make(Allocator allocator, sz length, bool timeout = false)
 }
 
 
-module std::crypto::entropy @private @if (env::WIN32);
+module std::crypto::entropy @private @feat(WIN32);
 import std::os::win32, std::thread;
 
 OnceFlag run_once;
@@ -115,8 +124,6 @@ macro sz entropy_syscall_id() @const
 				$case env::X86: return 355;
 			$endswitch
 		// $case env::OPENBSD: return 7;   // https://github.com/openbsd/src/blob/a944417af3ca44cd189efef88c2299690e2958fd/sys/sys/syscall.h#L29
-		$case env::FREEBSD: return 563;   // https://github.com/freebsd/freebsd-src/blob/ff2c98b30b57b9763e2a6575f729bab676e6c025/sys/sys/syscall.h#L504
-		$case env::NETBSD: return 91;   // https://github.com/NetBSD/src/blob/51f0c24a1280db0c2e0b5391594c7782d8fd07e8/sys/sys/syscall.h#L275
 		$default: $error "No entropy-providing syscall identifier exists for the current environment.";
 	$endswitch
 }
@@ -129,21 +136,22 @@ macro sz entropy_syscall_id() @const
 *>
 fn void? unix_fallback(char[] buffer, bool timeout = false)
 {
+	if (!buffer) return;
 	File rnd_file = file::open("/dev/urandom", "r") ?? file::open("/dev/random", "r") ?? SECURE_RANDOM_UNAVAILABLE~!;
 	defer (void)rnd_file.close();
 	sz count;
 	for (sz prevent_block = 0; count < buffer.len && (!timeout || prevent_block < 1_000); prevent_block++)
 	{
-		count += rnd_file.read(buffer) ?? SECURE_RANDOM_UNAVAILABLE~!;
+		count += rnd_file.read(buffer[count..]) ?? SECURE_RANDOM_UNAVAILABLE~!;
 	}
 	if (count < buffer.len) return TIMEOUT~;
 }
 
 <*
- Import for OpenBSD which fills an existing buffer with high-entropy data.
+ Import for the BSDs and Darwin which fills an existing buffer with high-entropy data.
  See: https://man.openbsd.org/arc4random.3
 *>
-extern fn void arc4random_buf(void* buf, sz nbytes) @if (env::OPENBSD || env::DARWIN);
+extern fn void arc4random_buf(void* buf, sz nbytes) @feat(BSD, DARWIN);
 
 /*
  NOTE: `getentropy` for emscripten might be a better option

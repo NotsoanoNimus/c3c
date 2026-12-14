@@ -1,9 +1,10 @@
-module std::os::process @if(env::WIN32 || env::POSIX);
+module std::os::process @feat(WIN32, POSIX);
 import std::io, libc, std::os, std::net::os;
 
 // This code is based on https://github.com/sheredom/subprocess.h
 
-faultdef
+excuse
+{
 	FAILED_TO_CREATE_PIPE,
 	FAILED_TO_OPEN_STDIN,
 	FAILED_TO_OPEN_STDOUT,
@@ -12,29 +13,30 @@ faultdef
 	FAILED_TO_BIND_STDOUT,
 	FAILED_TO_BIND_STDERR,
 	FAILED_TO_START_PROCESS,
+	COMMAND_LINE_TOO_LONG,
 	FAILED_TO_INITIALIZE_ACTIONS,
 	PROCESS_JOIN_FAILED,
 	PROCESS_TERMINATION_FAILED,
-	READ_FAILED;
-
+	READ_FAILED
+}
 struct Process
 {
 	CFile stdin_file;
 	CFile stdout_file;
 	CFile stderr_file;
 	
-	Win32_HANDLE hProcess @if(env::WIN32);
-	Win32_HANDLE hStdInput @if(env::WIN32);
-	Win32_HANDLE hEventOutput @if(env::WIN32);
-	Win32_HANDLE hEventError @if(env::WIN32);
+	Win32_HANDLE hProcess @feat(WIN32);
+	Win32_HANDLE hStdInput @feat(WIN32);
+	Win32_HANDLE hEventOutput @feat(WIN32);
+	Win32_HANDLE hEventError @feat(WIN32);
 
-	Pid_t child @if(!env::WIN32);
-	int return_status @if(env::POSIX);
+	Pid_t child @feat(!WIN32);
+	int return_status @feat(POSIX);
 
 	bool is_alive;
 }
 
-constdef SpawnOptions
+constset SpawnOptions
 {
 	STDERR_TO_STDOUT    = 1 << 0,
 	INHERIT_ENV         = 1 << 1,
@@ -89,7 +91,7 @@ fn int? run(String[] command_line, SpawnOptions options = {}, String[] environme
  @require !environment || !(options & INHERIT_ENV)
 *>
 fn Process? spawn(String[] command_line, SpawnOptions options = {}, String[] environment = {},
-                  ProcessStdio in = DEFAULT, ProcessStdio out = DEFAULT, ProcessStdio err = DEFAULT) @if(env::WIN32 || env::POSIX)
+                  ProcessStdio in = DEFAULT, ProcessStdio out = DEFAULT, ProcessStdio err = DEFAULT) @feat(WIN32, POSIX)
 {
 	update_default(&in, &out, &err, !!(options & INHERIT_STDIO));
 
@@ -218,7 +220,7 @@ $if env::WIN32:
 	
 		if (!win32::createProcessW(
 			null,
-			convert_command_line_win32(command_line),
+			convert_command_line_win32(command_line)!,
 			null,                   // process security attributes
 			null,                   // primary thread security attributes
 			1,                      // handles are inherited
@@ -379,7 +381,7 @@ $endif
 
 
 
-fn CInt? Process.join(&self) @if(env::POSIX)
+fn CInt? Process.join(&self) @feat(POSIX)
 {
 	if (self.stdin_file)
 	{
@@ -407,7 +409,7 @@ fn File Process.stderr(&self)
 	return file::from_handle(self.stderr_file);
 }
 
-fn CInt? Process.join(&self) @if(env::WIN32)
+fn CInt? Process.join(&self) @feat(WIN32)
 {
 	if (self.stdin_file)
 	{
@@ -454,7 +456,7 @@ fn void? Process.terminate(&self)
 <*
  @require size <= Win32_DWORD::max
 *>
-fn sz? read_from_file_win32(CFile file, Win32_HANDLE event_handle, char* buffer, sz size) @if(env::WIN32) @local
+fn sz? read_from_file_win32(CFile file, Win32_HANDLE event_handle, char* buffer, sz size) @feat(WIN32) @local
 {
 	CInt fd = libc::fileno(file);
 	Win32_DWORD bytes_read = 0;
@@ -481,7 +483,7 @@ fn sz? read_from_file_win32(CFile file, Win32_HANDLE event_handle, char* buffer,
 	return bytes_read;
 }
 
-fn sz? read_from_file_posix(CFile file, char* buffer, sz size) @if(env::POSIX) @local
+fn sz? read_from_file_posix(CFile file, char* buffer, sz size) @feat(POSIX) @local
 {
 	sz bytes_read = libc::read(libc::fileno(file), buffer, (usz)size);
 	if (bytes_read < 0)
@@ -540,7 +542,7 @@ fn sz? Process.write_stdin(&self, char[] buffer)
 	defer try (void)os::native_fflush(self.stdin_file);
 	return os::native_fwrite(self.stdin_file, buffer);
 }
-fn void? create_named_pipe_helper(void** rd, void **wr) @local @if(env::WIN32)
+fn void? create_named_pipe_helper(void** rd, void **wr) @local @feat(WIN32)
 {
 	Win32_SECURITY_ATTRIBUTES sa_attr = { Win32_SECURITY_ATTRIBUTES::size, null, 1 };
 
@@ -560,50 +562,41 @@ fn void? create_named_pipe_helper(void** rd, void **wr) @local @if(env::WIN32)
 	if (win32::INVALID_HANDLE_VALUE == *wr) return FAILED_TO_CREATE_PIPE~;
 }
 
-fn WString convert_command_line_win32(String[] command_line) @inline @if(env::WIN32) @local
+fn WString? convert_command_line_win32(String[] command_line) @inline @feat(WIN32) @local
 {
 	DString str = dstring::temp_with_capacity(512);
-	foreach LINE: (i, s : command_line)
+	foreach (i, s : command_line)
 	{
 		if (i != 0) str.append(' ');
-
-		do CHECK_WS:
+		if (s.len && !@ok(s.index_of_chars(" \t\n\v\"")))
 		{
-			foreach (c : s)
-			{
-				switch (c)
-				{
-					case '\t':
-					case ' ':
-					case '\v':
-						break CHECK_WS;
-				}
-			}
 			str.append(s);
-			continue LINE;
-		};
+			continue;
+		}
 		str.append('"');
-		foreach (j, c : s)
+		sz backslashes = 0;
+		foreach (c : s)
 		{
 			switch (c)
 			{
-				case '\\':
-					if (j != s.len - 1 && s[j + 1] == '"') str.append('\\');
-				case '"':
-					str.append('\\');
+				case '\\': backslashes++;
+				case '"': str.append_char_repeat('\\', backslashes + 1); nextcase default;
+				default: backslashes = 0;
 			}
 			str.append(c);
 		}
+		str.append_char_repeat('\\', backslashes);
 		str.append('"');
 	}
-	str.append('\0');
-	return str.str_view().to_temp_wstring()!!;
+	Char16[] wstr = str.str_view().to_temp_utf16()!;
+	if (wstr.len >= 32767) return COMMAND_LINE_TOO_LONG~;
+	return (WString)wstr.ptr;
 }
 
 <*
  @require command_line.len > 0
 *>
-fn ZString* copy_command_line(Allocator mem, String[] command_line) @local @inline @if(env::POSIX)
+fn ZString* copy_command_line(Allocator mem, String[] command_line) @local @inline @feat(POSIX)
 {
 	ZString* copy = alloc::alloc_array(mem, ZString, command_line.len + 1);
 	foreach (i, str : command_line)
@@ -614,8 +607,8 @@ fn ZString* copy_command_line(Allocator mem, String[] command_line) @local @inli
 	return copy;
 }
 
-const ZString[1] EMPTY_ENVIRONMENT @if(env::POSIX) = { null };
-fn ZString* copy_env(Allocator mem, String[] environment) @local @inline @if(env::POSIX)
+const ZString[1] EMPTY_ENVIRONMENT @feat(POSIX) = { null };
+fn ZString* copy_env(Allocator mem, String[] environment) @local @inline @feat(POSIX)
 {
 	if (!environment.len) return &EMPTY_ENVIRONMENT;
 	ZString* copy = alloc::alloc_array(mem, ZString, environment.len + 1);

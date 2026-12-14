@@ -1,4 +1,4 @@
-module std::thread::os @if(env::POSIX);
+module std::thread::os @feat(POSIX);
 import std::os::posix, std::time, libc;
 import std::thread;
 
@@ -19,8 +19,8 @@ struct NativeThread
 	Pthread_t pthread;
 	ThreadFn thread_fn;
     void* arg;
-    Sem_t sem @if (ANDROID_LINUX);
-    Pid_t tid @if (ANDROID_LINUX);
+    Sem_t sem @feat(ANDROID, LINUX);
+    Pid_t tid @feat(ANDROID, LINUX);
 }
 
 alias NativeOnceFlag = Pthread_once_t;
@@ -144,6 +144,8 @@ fn void NativeConditionVariable.broadcast(&cond)
 }
 
 <*
+ @param [&inout] mtx : "The mutex to wait on"
+
  @require mtx.is_initialized()
 *>
 fn void NativeConditionVariable.wait(&cond, NativeMutex* mtx)
@@ -152,6 +154,8 @@ fn void NativeConditionVariable.wait(&cond, NativeMutex* mtx)
 }
 
 <*
+ @param [&inout] mtx : "The mutex to wait on"
+
  @require mtx.is_initialized()
  @return? thread::WAIT_TIMEOUT
 *>
@@ -162,6 +166,8 @@ fn void? NativeConditionVariable.wait_timeout(&cond, NativeMutex* mtx, long ms)
 }
 
 <*
+ @param [&inout] mtx : "The mutex to wait on"
+
  @require mtx.is_initialized()
  @return? thread::WAIT_TIMEOUT
 *>
@@ -173,6 +179,8 @@ fn void? NativeConditionVariable.wait_timeout_duration(&cond, NativeMutex* mtx, 
 }
 
 <*
+ @param [&inout] mtx : "The mutex to wait on"
+
  @require mtx.is_initialized()
  @return? thread::WAIT_TIMEOUT
 *>
@@ -199,11 +207,11 @@ tlocal NativeThread current_thread @private;
 fn void* callback(void* arg) @private
 {
 	NativeThread* thread = arg;
-	current_thread = *thread;
 	$if ANDROID_LINUX:
 		thread.tid = (Pid_t)@syscall(libc::SYS_GETTID);
 		os::sem_post(&thread.sem);
 	$endif
+	current_thread = *thread;
 	return (void*)(iptr)thread.thread_fn(thread.arg);
 }
 

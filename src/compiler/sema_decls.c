@@ -4,18 +4,18 @@
 
 #include "sema_internal.h"
 
-static inline bool sema_analyse_func(SemaContext *context, Decl *decl, bool *erase_decl);
+static inline bool sema_analyse_func(SemaContext *context, Decl *decl, bool *erase_decl); // NOLINT
 static inline bool sema_analyse_macro(SemaContext *context, Decl *decl, bool *erase_decl);
 static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, TypeInfo *method_parent, Decl *decl);
 static inline bool sema_analyse_main_function(SemaContext *context, Decl *decl);
-static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, Decl **decls, Decl *current,
-                                                        unsigned current_index);
+static void sema_fixup_global_temps_after_generation(CompilationUnit *unit, int start, Decl *owner, bool writable);
+static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, Decl **decls, Decl *current, int current_index);
 static inline bool sema_analyse_method(SemaContext *context, Decl *decl);
 static inline bool sema_is_valid_method_param(SemaContext *context, Decl *param, Type *parent_type, bool is_dynamic);
 static inline bool sema_analyse_macro_method(SemaContext *context, Decl *decl);
 static inline bool unit_add_base_extension_method(SemaContext *context, Type *type, Decl *method);
 static inline bool type_add_method(SemaContext *context, Type *parent_type, Decl *method);
-static bool sema_analyse_operator_common(SemaContext *context, Decl *method, TypeInfo **rtype_ptr, Decl ***params_ptr, uint32_t parameters);
+static bool sema_analyse_operator_common(SemaContext *context, Decl *method, TypeInfo **rtype_ptr, Decl ***params_ptr, int parameters);
 static inline bool sema_analyse_operator_element_at(SemaContext *context, Decl *method);
 static inline bool sema_analyse_operator_element_set(SemaContext *context, Decl *method);
 static inline bool sema_analyse_operator_len(SemaContext *context, Decl *method);
@@ -25,14 +25,14 @@ static inline const char *method_name_by_decl(Decl *method_like);
 
 static bool sema_analyse_struct_union(SemaContext *context, Decl *decl, bool *erase_decl);
 static bool sema_analyse_bitstruct(SemaContext *context, Decl *decl, bool *erase_decl);
-static bool sema_analyse_union_members(SemaContext *context, Decl *decl);
+static bool sema_analyse_union_members(SemaContext *context, Decl *union_decl);
 static bool sema_analyse_struct_members(SemaContext *context, Decl *decl);
 static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent, Decl *decl, bool *erase_decl);
-static inline bool sema_check_struct_holes(SemaContext *context, Decl *decl, Decl *member);
-static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *parent, Decl *member, unsigned index, bool allow_overlap, bool *erase_decl);
+static inline bool sema_check_struct_holes(SemaContext *context, Decl *parent, Decl *member);
+static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *parent, Decl *member, int index, bool allow_overlap, bool *erase_decl);
 static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, bool *check_defined);
 
-static inline bool sema_analyse_doc_header(SemaContext *context, DeclId doc, Decl **params, Decl **extra_params, bool *pure_ref, bool is_raw_vaarg);
+static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs, Decl **params, Decl **extra_params, bool *pure_ref, bool is_raw_vaarg);
 
 static const char *attribute_domain_to_string(AttributeDomain domain);
 static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_data, Decl *decl, Attr *attr, AttributeDomain domain, bool *erase_decl);
@@ -46,34 +46,47 @@ static inline bool sema_analyse_type_alias(SemaContext *context, Decl *decl, boo
 static bool sema_analyse_variable_type(SemaContext *context, Type *type, SourceLocId loc);
 static inline bool sema_analyse_alias(SemaContext *context, Decl *decl, bool *erase_decl);
 static inline bool sema_analyse_typedef(SemaContext *context, Decl *decl, bool *erase_decl);
+static inline bool sema_analyse_enum_param(SemaContext *context, Decl *param);
+static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *erase_decl);
+static inline bool sema_analyse_constset(SemaContext *context, Decl *decl, bool *erase_decl);
 
+/*
+ * Check `@align` - must be integer, 0 < align <= MAX_ALIGNMENT, and be power-of-two
+ */
 static inline bool sema_resolve_align_expr(SemaContext *context, Expr *expr, AlignSize *result)
 {
 	if (!sema_analyse_expr_rvalue(context, expr)) return false;
-	if (!expr_is_const_int(expr))
-	{
-		RETURN_SEMA_ERROR(expr, "Expected a constant integer value as argument.");
-	}
+
+	// Must be constant int
+	if (!expr_is_const_int(expr)) RETURN_SEMA_ERROR(expr, "Expected a constant integer value as argument.");
+
+	// Must be <= MAX_ALIGNMENT
 	if (int_ucomp(expr->const_expr.ixx, MAX_ALIGNMENT, BINARYOP_GT))
 	{
-		RETURN_SEMA_ERROR(expr, "Alignment must be less or equal to %ull.", MAX_ALIGNMENT);
+		RETURN_SEMA_ERROR(expr, "Alignment must be less or equal to %lld.", (long long)MAX_ALIGNMENT);
 	}
+
+	// Must be > 0
 	if (int_ucomp(expr->const_expr.ixx, 0, BINARYOP_LE))
 	{
 		RETURN_SEMA_ERROR(expr, "Alignment must be greater than zero.");
 	}
+
+	// Must be power of two
 	uint64_t align = int_to_u64(expr->const_expr.ixx);
 	if (!is_power_of_two(align))
 	{
 		RETURN_SEMA_ERROR(expr, "Alignment must be a power of two.");
 	}
+
+	// Done
 	*result = (AlignSize)align;
 	return true;
 }
-static inline bool sema_analyse_enum_param(SemaContext *context, Decl *param);
-static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *erase_decl);
-static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool *erase_decl);
 
+/*
+ * Check `@section`, only some static checking for MACH-O
+ */
 static bool sema_check_section(SemaContext *context, Attr *attr)
 {
 	Expr *expr = attr->exprs[0];
@@ -109,11 +122,10 @@ static bool sema_check_section(SemaContext *context, Attr *attr)
 /**
  * Check parameter name uniqueness and that the type is not void.
  */
-static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, Decl **decls, Decl *current,
-                                                        unsigned current_index)
+static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, Decl **decls, Decl *current, int current_index)
 {
-
 	const char *name = current->name;
+
 	// There is no need to do a check if it is anonymous.
 	if (!name) return true;
 
@@ -122,6 +134,7 @@ static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, De
 	// a hash map would be more expensive to set up.
 	for (int i = 0; i < current_index; i++)
 	{
+		// Does the name match?
 		if (decls[i] && name == decls[i]->name)
 		{
 			SEMA_ERROR(current, "Duplicate parameter name '%s'.", name);
@@ -130,32 +143,48 @@ static inline bool sema_check_param_uniqueness_and_type(SemaContext *context, De
 			return false;
 		}
 	}
+
+	// All ok
 	return true;
 }
 
 /**
  * Look at all the interface declarations, optionally type check the interfaces completely if needed.
+ *
+ * @param context The context
+ * @param decl The declaration to test
+ * @param resolve_interfaces Semantically check the interface(s)
  */
-static inline bool sema_resolve_implemented_interfaces(SemaContext *context, Decl *decl, bool deep)
+static inline bool sema_resolve_implemented_interfaces(SemaContext *context, Decl *decl, bool resolve_interfaces)
 {
 	TypeInfo **interfaces = decl->interfaces;
-	unsigned count = vec_size(interfaces);
+	int count = vec_size(interfaces);
+
+	// Let's max out the number of interfaces. Not strictly needed.
+	if (count > MAX_INTERFACES) RETURN_SEMA_ERROR(interfaces[0], "The maximum number of interfaces (%d) is exeeded.", MAX_INTERFACES);
+
 	// No interfaces? Then we're done. This is the most common case.
 	if (!count) return true;
 
-	for (unsigned i = 0; i < count; i++)
+	for (int i = 0; i < count; i++)
 	{
 		TypeInfo *inf_info = interfaces[i];
-		// Resolve the name
+
+		// Resolve the name of the interface
 		if (!sema_resolve_type_info(context, inf_info, RESOLVE_TYPE_DEFAULT)) return false;
-		Type *inf_type = inf_info->type->canonical;
+
+		CanonicalType *inf_type = inf_info->type->canonical;
+
+		// Check that it's a proper interface
 		if (inf_type->type_kind != TYPE_INTERFACE)
 		{
 			RETURN_SEMA_ERROR(inf_info, "Expected an interface name, but %s is not an interface.",
 							  type_quoted_error_string(inf_type));
 		}
+
 		// We don't permit duplicates as this would affect the implementation ordering.
-		for (unsigned j = 0; j < i; j++)
+		// O(n^2) more than 1-2 interfaces is EXTREMELY unlikely, and we cap at 127.
+		for (int j = 0; j < i; j++)
 		{
 			if (interfaces[j]->type->canonical == inf_type)
 			{
@@ -164,8 +193,8 @@ static inline bool sema_resolve_implemented_interfaces(SemaContext *context, Dec
 								  inf_type->name);
 			}
 		}
-		// If this is a deep check, then we also resolve the interface itself (this would mean resolving function types)
-		if (deep && !sema_resolve_type_decl(context, inf_type)) return false;
+		// If this is a resolve_interfaces check, then we also resolve the interface itself (this would mean resolving function types)
+		if (resolve_interfaces && !sema_analyse_decl(context, inf_type->decl)) return false;
 	}
 	return true;
 }
@@ -180,7 +209,10 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 	// Resolution might already have been completed in some cases due to $checks
 	if (decl->resolve_status == RESOLVE_DONE)
 	{
+		// Broken? Exit
 		if (!decl_ok(decl)) return false;
+
+		// If it has a name, push it on the stack
 		if (decl->name) sema_decl_stack_push(decl);
 		return true;
 	}
@@ -210,6 +242,7 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 		default:
 			UNREACHABLE
 	}
+
 	// Check attributes.
 	if (!sema_analyse_attributes(context, decl, decl->attributes, domain, erase_decl)) return decl_poison(decl);
 
@@ -219,6 +252,7 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 	// If it has a name, place it in the decl stack to ensure it is unique.
 	if (decl->name)
 	{
+		// Look in the stack for duplicate names
 		Decl *other = sema_decl_stack_resolve_symbol(decl->name);
 		if (other)
 		{
@@ -239,6 +273,8 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 		case DECL_VAR:
 		{
 			ASSERT_SPAN(decl, decl->var.kind == VARDECL_MEMBER);
+
+			// Set it to running to detect circular dependencies
 			decl->resolve_status = RESOLVE_RUNNING;
 
 			// Resolve the type
@@ -272,7 +308,7 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 		case DECL_UNION:
 			// Extend the nopadding attributes to nested structs.
 			if (parent->attr_nopadding) decl->attr_nopadding = true;
-			if (parent->attr_compact) decl->attr_compact = true;
+			if (parent->strukt.is_compact) decl->strukt.is_compact = true;
 			FALLTHROUGH;
 			// The common case for all inline types:
 		case DECL_BITSTRUCT:
@@ -286,17 +322,32 @@ static inline bool sema_analyse_struct_member(SemaContext *context, Decl *parent
 	}
 }
 
-static inline bool sema_check_struct_holes(SemaContext *context, Decl *decl, Decl *member)
+/*
+ * Run check to see if a member would have padding where it shouldn't
+ */
+static inline bool sema_check_struct_holes(SemaContext *context, Decl *parent, Decl *member)
 {
+	// Get the underlying type, skipping things like typedef, constset
 	Type* member_type = type_flatten(member->type);
+
+	// If it's not a union or struct, then we're done
 	if (!type_is_union_or_strukt(member_type)) return true;
-	ASSERT(decl_is_struct_type(member_type->decl));
+
+	ASSERT(member_type->decl->resolve_status == RESOLVE_DONE);
+
+	// If it doesn't have any holes then we're done.
 	if (!member_type->decl->strukt.padded_decl_id) return true;
-	if (!decl->strukt.padded_decl_id) decl->strukt.padded_decl_id = member_type->decl->strukt.padded_decl_id;
-	if (decl->attr_compact)
+
+	// If the parent doesn't already have info about padding (i.e. it already signaled for this)
+	// Then set it here.
+	if (!parent->strukt.padded_decl_id) parent->strukt.padded_decl_id = member_type->decl->strukt.padded_decl_id;
+
+	// If it's compact then it's an error.
+	if (parent->strukt.is_compact)
 	{
 		SEMA_ERROR(member, "%s has padding and can't be used as the type of '%s', because members of a `@compact` type must all have zero padding.", type_quoted_error_string(member_type), member->name);
 		Decl* padded_decl = declptr(member_type->decl->strukt.padded_decl_id);
+
 		if (decl_is_struct_type(padded_decl))
 		{
 			SEMA_NOTE(padded_decl, "The first padding in %s would be added to the end of this type.",
@@ -308,6 +359,8 @@ static inline bool sema_check_struct_holes(SemaContext *context, Decl *decl, Dec
 		}
 		return false;
 	}
+
+	// Otherwise just continue.
 	return true;
 }
 
@@ -315,18 +368,18 @@ static inline bool sema_check_struct_holes(SemaContext *context, Decl *decl, Dec
 /**
  * Analyse union members, calculating alignment.
  */
-static bool sema_analyse_union_members(SemaContext *context, Decl *decl)
+static bool sema_analyse_union_members(SemaContext *context, Decl *union_decl)
 {
 	AlignSize max_size = 0;
 	ArrayIndex max_alignment_element = 0;
 	AlignSize max_alignment = 0;
 
-	Decl **members = decl->strukt.members;
-	unsigned member_count = vec_size(members);
+	Decl **members = union_decl->strukt.members;
+	int member_count = vec_size(members);
 	ASSERT(member_count > 0);
 
 	// Check all members
-	for (unsigned i = 0; i < member_count; i++)
+	for (int i = 0; i < member_count; i++)
 	{
 		AGAIN:;
 		Decl *member = members[i];
@@ -336,7 +389,7 @@ static bool sema_analyse_union_members(SemaContext *context, Decl *decl)
 		bool erase_decl = false;
 
 		// Check the member
-		if (!sema_analyse_struct_member(context, decl, member, &erase_decl)) // NOLINT
+		if (!sema_analyse_struct_member(context, union_decl, member, &erase_decl)) // NOLINT
 		{
 			// Failed
 			return decl_poison(member);
@@ -351,33 +404,43 @@ static bool sema_analyse_union_members(SemaContext *context, Decl *decl)
 			if (i < member_count) goto AGAIN;
 			break;
 		}
+
+		// We need to check for flexible array members, which is not supported in unions.
 		if (member->type->type_kind == TYPE_INFERRED_ARRAY)
 		{
 			decl_poison(member);
 			RETURN_SEMA_ERROR(member, "Flexible array members not allowed in unions.");
 		}
+
+		// Calculate alignment for the member
 		AlignSize member_alignment;
 		if (!sema_set_alignment(context, member->type, &member_alignment, false)) return false;
-		if (!sema_check_struct_holes(context, decl, member)) return false;
+
+		// Detect holes
+		if (!sema_check_struct_holes(context, union_decl, member)) return false;
 
 		ByteSize member_size = type_size(member->type);
-		if (member_size > MAX_STRUCT_SIZE) RETURN_SEMA_ERROR(member, "Union member '%s' would cause the union to become too large (exceeding 2 GB).", member->name);
+		if (member_size > MAX_STRUCT_SIZE) RETURN_SEMA_ERROR(member, "Union member '%s' would cause the union to become too large (exceeding %d GB).", member->name, (int)(MAX_STRUCT_SIZE >> 30));
 
 		ASSERT(member_size <= MAX_TYPE_SIZE);
-		// Update max alignment
+
+		// Update alignment from `@align` attribute if it exists
 		if (member->alignment > member_alignment) member_alignment = member->alignment;
+
+		// Update max alignment as needed
 		if (member_alignment > max_alignment)
 		{
 			max_alignment = member_alignment;
 			max_alignment_element = (ArrayIndex)i;
 		}
-		// Update max size
+
+		// Update max size as needed
 		if (member_size > max_size)
 		{
-			//max_size_element = i;
 			max_size = (AlignSize)member_size;
 			// If this is bigger than the previous with max
 			// alignment, pick this as the maximum size field.
+			// So given two elements with the same size, pick the one with the greater alignment
 			if (max_alignment_element != (ArrayIndex)i && max_alignment == member_alignment)
 			{
 				max_alignment_element = (ArrayIndex)i;
@@ -386,35 +449,39 @@ static bool sema_analyse_union_members(SemaContext *context, Decl *decl)
 		// Offset is always 0
 		member->offset = 0;
 	}
+	// Because of `@if` we might not have any members left. That's an error.
 	if (!member_count)
 	{
-		RETURN_SEMA_ERROR(decl, "No union members exist after processing attributes, this is not allowed. Please make sure it has at least one member.");
+		RETURN_SEMA_ERROR(union_decl, "No union members exist after processing attributes, this is not allowed. Please make sure it has at least one member.");
 	}
-	ASSERT(decl_ok(decl));
 
-	// 1. If packed, then the alignment is zero, unless previously given
-	if (decl->is_packed && !decl->alignment) decl->alignment = 1;
+
+	ASSERT(decl_ok(union_decl));
+
+	// 1. If packed, then the alignment is 1, unless previously given
+	if (union_decl->strukt.is_packed && !union_decl->alignment) union_decl->alignment = 1;
 
 	// 2. otherwise pick the highest of the natural alignment and the given alignment.
-	if (!decl->is_packed && decl->alignment < max_alignment) decl->alignment = max_alignment;
+	if (!union_decl->strukt.is_packed && union_decl->alignment < max_alignment) union_decl->alignment = max_alignment;
 
 	// We're only packed if the max alignment is > 1
-	decl->is_packed = decl->is_packed && max_alignment > 1;
+	union_decl->strukt.is_packed = union_decl->strukt.is_packed && max_alignment > 1;
 
 	// "Representative" type is the one with the maximum alignment.
 	ASSERT(max_alignment_element >= 0);
-	decl->strukt.union_rep = max_alignment_element;
+	ASSERT(max_alignment_element <= STRUCT_INDEX_MAX);
+	union_decl->strukt.union_rep = (StructIndex)max_alignment_element;
 
 	// All members share the same alignment
 	FOREACH(Decl *, member, members)
 	{
-		member->alignment = decl->alignment;
+		member->alignment = union_decl->alignment;
 	}
 
 	ASSERT(max_size);
 
 	// The actual size might be larger than the max size due to alignment.
-	AlignSize size = aligned_offset(max_size, decl->alignment);
+	AlignSize size = aligned_offset(max_size, union_decl->alignment);
 
 	ByteSize rep_size = type_size(members[max_alignment_element]->type);
 
@@ -422,25 +489,34 @@ static bool sema_analyse_union_members(SemaContext *context, Decl *decl)
 	// padding – typically used with LLVM lowering.
 	if (size > rep_size)
 	{
-		decl->strukt.padding = (AlignSize)(size - rep_size);
+		ByteSize padding = size - rep_size;
+		if (padding > MAX_STRUCT_PADDING)  RETURN_SEMA_ERROR(union_decl, "The struct padding would exceed %lld.", (long long int)padding);
+		union_decl->strukt.padding = (unsigned short)padding;
 	}
 
-	decl->strukt.size = size;
+	union_decl->strukt.size = size;
 	return true;
 }
 
+/*
+ * Get the "natural" alignment, that is – the one which C would give it and which LLVM
+ * assumes
+ */
 AlignSize sema_get_max_natural_alignment(Type *type)
 {
 RETRY:;
 	switch (type->type_kind)
 	{
 		case TYPE_OPTIONAL:
+			// Use underlying type
 			type = type->optional;
 			goto RETRY;
 		case TYPE_TYPEDEF:
+			// Use underlying type
 			type = type->decl->distinct->type;
 			goto RETRY;
 		case TYPE_ALIAS:
+			// Use underlying type
 			type = type->canonical;
 			goto RETRY;
 		case TYPE_POISONED:
@@ -449,9 +525,9 @@ RETRY:;
 		case TYPE_WILDCARD:
 			UNREACHABLE
 		case TYPE_VOID:
+			// Set to 1 to allow void* to be handled easily.
 			return 1;
 		case TYPE_BOOL:
-			return 1;
 		case ALL_INTS:
 		case ALL_FLOATS:
 			return type->builtin.abi_alignment;
@@ -465,13 +541,17 @@ RETRY:;
 		case TYPE_SLICE:
 			return compiler.platform.align_pointer.align / 8;
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
+			// Look at the container type
 			type = enum_inner_type(type);
 			goto RETRY;
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		{
-			if (type->decl->is_packed) return 1;
+			// If packed => 1
+			if (type->decl->strukt.is_packed) return 1;
+
+			// Find the max alignment in all elements
 			AlignSize max = 0;
 			FOREACH(Decl *, member, type->decl->strukt.members)
 			{
@@ -504,14 +584,14 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 	AlignSize natural_alignment = 1;
 	AlignSize actual_alignment = 1;
 	bool is_unaligned = false;
-	AlignSize size = 0;
-	AlignSize offset = 0;
-	bool is_packed = decl->is_packed;
+	ByteSize size = 0;
+	ByteSize offset = 0;
+	bool is_packed = decl->strukt.is_packed;
 	Decl **struct_members = decl->strukt.members;
-	unsigned member_count = vec_size(struct_members);
+	int member_count = vec_size(struct_members);
 	ASSERT(member_count > 0 && "This analysis should only be called on member_count > 0");
 	bool is_naturally_aligned = !is_packed;
-	for (unsigned i = 0; i < member_count; i++)
+	for (int i = 0; i < member_count; i++)
 	{
 	AGAIN:;
 		Decl *member = struct_members[i];
@@ -574,7 +654,16 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 		AlignSize member_type_alignment;
 		if (type_is_user_defined(member_type) && member_type->decl->resolve_status == RESOLVE_RUNNING)
 		{
-			SEMA_ERROR(member, "Recursive definition of %s.", type_quoted_error_string(member_type));
+			SEMA_ERROR(member_type->decl, "Recursive definition of %s.", type_quoted_error_string(member_type));
+			TypeInfo *type = type_infoptrzero(member->var.type_info);
+			if (type)
+			{
+				SEMA_NOTE(type, "Used as a member here.");
+			}
+			else
+			{
+				SEMA_NOTE(member, "Used as a member here.");
+			}
 			return decl_poison(decl);
 		}
 		if (!sema_set_alignment(context, member->type, &member_type_alignment, false)) return decl_poison(decl);
@@ -601,9 +690,9 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 
 		// In the case of a struct, we will align this to the next offset,
 		// using the alignment of the member.
-		unsigned align_offset = aligned_offset(offset, member_alignment);
+		AlignSize align_offset = aligned_offset((AlignSize)offset, member_alignment);
 
-		unsigned natural_align_offset = aligned_offset(offset, member_natural_alignment);
+		AlignSize natural_align_offset = aligned_offset((AlignSize)offset, member_natural_alignment);
 
 		// If the natural align is different from the aligned offset we have two cases:
 		if (natural_align_offset != align_offset)
@@ -620,7 +709,8 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 				// Otherwise we have a greater offset, and in this case
 				// we add padding for the difference.
 				ASSERT(natural_align_offset < align_offset);
-				member->padding = align_offset - offset;
+				ASSERT(align_offset - offset <= ALIGN_SIZE_MAX);
+				member->padding = (AlignSize)(align_offset - offset);
 			}
 		}
 
@@ -630,20 +720,22 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 		{
 			ASSERT(decl_is_struct_type(decl));
 			if (!decl->strukt.padded_decl_id) decl->strukt.padded_decl_id = declid(member);
+			ByteSize padding = align_offset - offset;
+			if (padding > ALIGN_SIZE_MAX) RETURN_SEMA_ERROR(member, "The padding added would exceed %d.", (int)ALIGN_SIZE_MAX);
 			if (decl->attr_nopadding || member->attr_nopadding)
 			{
-				RETURN_SEMA_ERROR(member, "%d bytes of padding would be added to align this member which is not allowed with `@nopadding` and `@compact`.", align_offset - offset);
+				RETURN_SEMA_ERROR(member, "%d bytes of padding would be added to align this member which is not allowed with `@nopadding` and `@compact`.", (int)(padding));
 			}
-			member->padding = align_offset - offset;
+			member->padding = (AlignSize)(align_offset - offset);
 		}
 
 		if (!sema_check_struct_holes(context, decl, member)) return false;
 
 		offset = align_offset;
-		member->offset = offset;
-		AlignSize sz = offset;
+		ASSERT(offset <= MAX_STRUCT_SIZE);
+		member->offset = (TypeSize)offset;
 		offset += type_size(member->type);
-		if (offset < sz || offset > MAX_STRUCT_SIZE) RETURN_SEMA_ERROR(member, "Struct member '%s' would cause the struct to become too large (exceeding 2 GB).", member->name);
+		if (offset > MAX_STRUCT_SIZE) RETURN_SEMA_ERROR(member, "Struct member '%s' would cause the struct to become too large (exceeding %d GB).", member->name, (int)(MAX_STRUCT_SIZE / ((ByteSize)1024 * 1024 * 1024)));
 	}
 
 	if (!member_count)
@@ -654,21 +746,23 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 	// Set the alignment:
 
 	// 1. If packed, use the alignment given, otherwise set to 1.
-	if (decl->is_packed && !decl->alignment) decl->alignment = 1;
+	if (decl->strukt.is_packed && !decl->alignment) decl->alignment = 1;
 
 	// 2. otherwise pick the highest of the actual alignment and the given alignment.
-	if (!decl->is_packed && decl->alignment < actual_alignment) decl->alignment = actual_alignment;
+	if (!decl->strukt.is_packed && decl->alignment < actual_alignment) decl->alignment = actual_alignment;
 
 	// We must now possibly add the end padding.
 	// First we calculate the actual size
-	size = aligned_offset(offset, decl->alignment);
+	size = aligned_offset((AlignSize)offset, decl->alignment);
 
 	// We might get a size that is greater than the natural alignment
 	// in this case we need an additional padding
-	AlignSize natural_size = aligned_offset(offset, natural_alignment);
+	AlignSize natural_size = aligned_offset((AlignSize)offset, natural_alignment);
 	if (size > natural_size)
 	{
-		decl->strukt.padding = size - offset;
+		ByteSize padding = size - offset;
+		if (padding > MAX_STRUCT_PADDING)  RETURN_SEMA_ERROR(decl, "The struct padding would exceed %lld.", (long long int)padding);
+		decl->strukt.padding = (unsigned short)(size - offset);
 	}
 
 	// If the size is smaller the naturally aligned struct, then it is also unaligned
@@ -679,7 +773,9 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 	if (is_unaligned && size > offset)
 	{
 		ASSERT(!decl->strukt.padding || decl->strukt.padding == size - offset);
-		decl->strukt.padding = size - offset;
+		ByteSize padding = size - offset;
+		if (padding > MAX_STRUCT_PADDING)  RETURN_SEMA_ERROR(decl, "The struct padding would exceed %lld.", (long long int)padding);
+		decl->strukt.padding = (unsigned short)(size - offset);
 	}
 
 	if (decl->attr_nopadding && type_is_substruct(decl->type))
@@ -698,30 +794,38 @@ static bool sema_analyse_struct_members(SemaContext *context, Decl *decl)
 		if (!decl->strukt.padded_decl_id) decl->strukt.padded_decl_id = declid(decl);
 		if (decl->attr_nopadding)
 		{
-			RETURN_SEMA_ERROR(decl, "%d bytes of padding would be added to the end this struct which is not allowed with `@nopadding` and `@compact`.", size - offset);
+			RETURN_SEMA_ERROR(decl, "%d bytes of padding would be added to the end this struct which is not allowed with `@nopadding` and `@compact`.", (int)(size - offset));
 		}
 	}
 
-	decl->is_packed = is_unaligned;
+	decl->strukt.is_packed = is_unaligned;
 	// Strip padding if we are aligned.
-	if (!decl->is_packed && is_naturally_aligned)
+	if (!decl->strukt.is_packed && is_naturally_aligned)
 	{
-		for (unsigned i = 0; i < member_count; i++)
+		for (int i = 0; i < member_count; i++)
 		{
 			Decl *member = struct_members[i];
 			member->padding = 0;
 		}
 	}
-	decl->strukt.size = size;
+	ASSERT(size <= MAX_TYPE_SIZE);
+	decl->strukt.size = (TypeSize)size;
 	return true;
 }
 
+/*
+ * Analyse struct or union
+ */
 static bool sema_analyse_struct_union(SemaContext *context, Decl *decl, bool *erase_decl)
 {
 	// Begin by analysing attributes
 	bool is_union = decl->decl_kind == DECL_UNION;
 	AttributeDomain domain = is_union ? ATTR_UNION : ATTR_STRUCT;
+
+	// Resolve attributes
 	if (!sema_analyse_attributes(context, decl, decl->attributes, domain, erase_decl)) return decl_poison(decl);
+
+	// If we already had something deprecated, don't show more deprecation
 	if (decl_is_deprecated(decl)) context->call_env.ignore_deprecation = true;
 
 	// If an @if attribute erases it, end here
@@ -742,6 +846,7 @@ static bool sema_analyse_struct_union(SemaContext *context, Decl *decl, bool *er
 	// If we have a name, we need to create a new decl stack
 	Decl** state = decl->name ? sema_decl_stack_store() : NULL;
 
+	// Analyse the members
 	bool success = is_union
 			? sema_analyse_union_members(context, decl)
 			: sema_analyse_struct_members(context, decl);
@@ -759,7 +864,7 @@ static bool sema_analyse_struct_union(SemaContext *context, Decl *decl, bool *er
 	return true;
 }
 
-static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *parent, Decl *member, unsigned index, bool allow_overlap, bool *erase_decl)
+static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *parent, Decl *member, int index, bool allow_overlap, bool *erase_decl)
 {
 
 	if (member->resolve_status == RESOLVE_DONE)
@@ -819,7 +924,7 @@ static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *par
 
 	// Resolve the bit range, starting with the beginning
 
-	unsigned start_bit, end_bit;
+	int start_bit, end_bit;
 
 	if (is_consecutive)
 	{
@@ -857,7 +962,7 @@ static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *par
 			return false;
 		}
 
-		end_bit = start_bit = (unsigned)start->const_expr.ixx.i.low;
+		end_bit = start_bit = (int)start->const_expr.ixx.i.low;
 
 		// Handle the end
 		Expr *end = member->var.end;
@@ -875,7 +980,7 @@ static inline bool sema_analyse_bitstruct_member(SemaContext *context, Decl *par
 				SEMA_ERROR(end, "Expected at the most a bit index of %d.", bits - 1);
 				return false;
 			}
-			end_bit = (unsigned)end->const_expr.ixx.i.low;
+			end_bit = (int)end->const_expr.ixx.i.low;
 		}
 		else
 		{
@@ -924,7 +1029,7 @@ AFTER_BIT_CHECK:
 	if (!allow_overlap)
 	{
 		Decl **members = parent->strukt.members;
-		for (unsigned i = 0; i < index; i++)
+		for (int i = 0; i < index; i++)
 		{
 			Decl *other_member = members[i];
 			// Check for overlap.
@@ -956,15 +1061,17 @@ static bool sema_analyse_interface(SemaContext *context, Decl *decl, bool *erase
 	// If erased using @if, we exit.
 	if (*erase_decl) return true;
 
+	if (context->unit->module->is_compiler_rt) RETURN_SEMA_ERROR(decl, "Interfaces may not be used in compiler-rt.");
+
 	// Resolve the inherited interfaces deeply
 	if (!sema_resolve_implemented_interfaces(context, decl, true)) return false;
 
 	// Walk through the methods.
 	Decl **functions = decl->interface_methods;
-	unsigned count = vec_size(functions);
+	int count = vec_size(functions);
 
 	// Note that zero functions are allowed, this is useful for creating combinations of interfaces.
-	for (unsigned i = 0; i < count; i++)
+	for (int i = 0; i < count; i++)
 	{
 		RETRY:;
 		Decl *method = functions[i];
@@ -994,10 +1101,16 @@ static bool sema_analyse_interface(SemaContext *context, Decl *decl, bool *erase
 		}
 		if (method->func_decl.type_parent)
 		{
-			SEMA_ERROR(type_infoptr(method->func_decl.type_parent), "Interfaces should not be declared as methods.");
+			SEMA_ERROR(decl_find_method_target(method), "Interfaces should not be declared as methods.");
 			return decl_poison(method);
 		}
 		bool erase = false;
+		Decl **params = method->func_decl.signature.params;
+		if (params && params[0] && params[0]->var.self_addr)
+		{
+			SEMA_ERROR(params[0], "Interface methods have an implicit self, so '&' parameters are not allowed.");
+			return decl_poison(method);
+		}
 
 		// Insert the first parameter, which is the implicit `void*`
 		Decl *first = decl_new_var(NULL, decl->loc, NULL, VARDECL_PARAM);
@@ -1031,7 +1144,7 @@ static bool sema_analyse_interface(SemaContext *context, Decl *decl, bool *erase
 		const char *name = method->name;
 		// Do a simple check to ensure the same function isn't defined twice.
 		// note that this doesn't check if it's overlapping an inherited method, this is deliberate.
-		for (unsigned j = 0; j < i; j++)
+		for (int j = 0; j < i; j++)
 		{
 			if (functions[j]->name == name)
 			{
@@ -1062,7 +1175,7 @@ RETRY:
 		case TYPE_ANYFAULT:
 		case TYPE_TYPEID:
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		case TYPE_BITSTRUCT:
@@ -1072,6 +1185,7 @@ RETRY:
 		case TYPE_WILDCARD:
 			return true;
 		case TYPE_ALIAS:
+			if (type->decl->resolve_status != RESOLVE_DONE && !sema_resolve_type_decl(context, type)) return false;
 			type = type->canonical;
 			goto RETRY;
 		case TYPE_POINTER:
@@ -1118,10 +1232,10 @@ static bool sema_analyse_bitstruct(SemaContext *context, Decl *decl, bool *erase
 				type_quoted_error_string(decl->strukt.container_type->type));
 	}
 	Decl **members = decl->strukt.members;
-	unsigned member_count = vec_size(members);
+	int member_count = vec_size(members);
 
 	Decl **state = decl->name ? sema_decl_stack_store() : NULL;
-	for (unsigned i = 0; i < member_count; i++)
+	for (int i = 0; i < member_count; i++)
 	{
 		AGAIN:;
 		Decl *member = members[i];
@@ -1148,20 +1262,20 @@ static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, 
 	Variadic variadic_type = sig->variadic;
 	Decl **params = sig->params;
 
-	unsigned param_count = vec_size(params);
-	unsigned vararg_index = sig->vararg_index;
+	int param_count = vec_size(params);
+	int vararg_index = sig->vararg_index;
 	bool is_macro = sig->is_macro;
 	bool is_macro_at_name = sig->is_at_macro || sig->is_safemacro;
 	// Check return type
 	ASSERT(sig->rtype || sig->is_macro);
 	Type *rtype = NULL;
+	ResolveTypeKind resolve_type_kind_infer = is_macro ? RESOLVE_TYPE_ALLOW_INFER : RESOLVE_TYPE_DEFAULT;
+	ResolveTypeKind resolve_type_kind =  is_macro ? RESOLVE_TYPE_MACRO_METHOD : RESOLVE_TYPE_FUNC_METHOD;
 	int format_index = (int)sig->attrs.format - 1;
 	if (sig->rtype)
 	{
 		TypeInfo *rtype_info = type_infoptr(sig->rtype);
-		if (!sema_resolve_type_info(context, type_infoptr(sig->rtype),
-		                            is_macro ? RESOLVE_TYPE_ALLOW_INFER
-		                                     : RESOLVE_TYPE_DEFAULT)) return false;
+		if (!sema_resolve_type_info(context, type_infoptr(sig->rtype), resolve_type_kind_infer)) return false;
 		rtype = rtype_info->type;
 		switch (sema_resolve_storage_type(context, rtype))
 		{
@@ -1215,25 +1329,28 @@ static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, 
 
 	if (method_parent)
 	{
-		if (!sema_resolve_type_info(context, method_parent,
-		                            is_macro ? RESOLVE_TYPE_MACRO_METHOD : RESOLVE_TYPE_FUNC_METHOD)) return false;
+		if (!sema_resolve_type_info(context, method_parent, resolve_type_kind)) return false;
 	}
 
 	if (params && params[0] && params[0]->var.self_addr)
 	{
-		if (!method_parent)
-		{
-			RETURN_SEMA_ERROR(params[0], "Self parameters are only allowed on methods.");
-		}
 		if (params[0]->var.type_info)
 		{
+			if (!method_parent)
+			{
+				TypeInfo *type_info = type_infoptr(params[0]->var.type_info);
+				if (!sema_resolve_type_info(context, type_info, resolve_type_kind)) return false;
+				RETURN_SEMA_ERROR(params[0], "Self parameters `&` are only allowed on methods. Did you perhaps want '%s* %s'?", type_info->type->name, params[0]->name);
+			}
 			RETURN_SEMA_ERROR(type_infoptr(params[0]->var.type_info), "A self parameter should always be untyped, please remove the type here.");
 		}
+		if (!method_parent) RETURN_SEMA_ERROR(params[0], "Self parameters are only allowed on methods.");
 	}
 	// Fill in the type if the first parameter is lacking a type.
 	if (method_parent && params && params[0] && !params[0]->var.type_info)
 	{
 		Decl *param = params[0];
+		if (param->var.init_expr) RETURN_SEMA_ERROR(param->var.init_expr, "A self parameter cannot have a default value.");
 		Type *inferred_type = NULL;
 		switch (param->var.kind)
 		{
@@ -1283,7 +1400,7 @@ static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, 
 	}
 
 	// Check parameters
-	for (unsigned i = 0; i < param_count; i++)
+	for (int i = 0; i < param_count; i++)
 	{
 		Decl *param = params[i];
 		if (!param)
@@ -1328,9 +1445,7 @@ static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, 
 		TypeInfo *type_info = type_infoptrzero(param->var.type_info);
 		if (type_info)
 		{
-			if (!sema_resolve_type_info(context, type_info,
-			                            is_macro ? RESOLVE_TYPE_ALLOW_INFER
-			                                     : RESOLVE_TYPE_DEFAULT)) return decl_poison(param);
+			if (!sema_resolve_type_info(context, type_info, resolve_type_kind_infer)) return decl_poison(param);
 			param->type = type_info->type;
 			switch (sema_resolve_storage_type(context, type_info->type))
 			{
@@ -1363,10 +1478,19 @@ static inline bool sema_analyse_signature(SemaContext *context, Signature *sig, 
 				return decl_poison(param);
 			}
 		}
-		if (type_info && param->var.no_alias && !type_is_pointer(param->type) && type_flatten(param->type)->type_kind != TYPE_SLICE)
+		if (type_info && param->var.no_alias)
 		{
-			SEMA_ERROR(param, "The parameter was set to @noalias, but it was neither a slice nor a pointer. You need to either remove '@noalias' or use pointer/slice type.");
-			return decl_poison(param);
+			if (decl->decl_kind == DECL_FNTYPE)
+			{
+				SEMA_ERROR(param, "'@noalias' cannot be used on the parameters of a function type.");
+				return decl_poison(param);
+			}
+			TypeKind kind = type_flatten(param->type)->type_kind;
+			if (kind != TYPE_POINTER && kind != TYPE_SLICE)
+			{
+				SEMA_ERROR(param, "The parameter was set to @noalias, but it was neither a slice nor a pointer. You need to either remove '@noalias' or use pointer/slice type.");
+				return decl_poison(param);
+			}
 		}
 		switch (var_kind)
 		{
@@ -1490,9 +1614,9 @@ bool sema_analyse_function_signature(SemaContext *context, Decl *func_decl, Type
 	}
 
 	Type **types = NULL;
-	unsigned param_count = vec_size(params);
+	int param_count = vec_size(params);
 
-	for (unsigned i = 0; i < param_count; i++)
+	for (int i = 0; i < param_count; i++)
 	{
 		ASSERT(IS_RESOLVED(params[i]));
 		ASSERT(params[i]->type->canonical);
@@ -1538,7 +1662,7 @@ static inline bool sema_analyse_type_alias(SemaContext *context, Decl *decl, boo
 		return true;
 	}
 	Expr *info = decl->type_alias_decl.type_expr;
-	if (!sema_analyse_expr(context, info)) return false;
+	if (!sema_analyse_expr(context, info, EVAL_PLAIN)) return false;
 	Type *type = NULL;
 	if (info->expr_kind == EXPR_TYPEINFO)
 	{
@@ -1594,7 +1718,6 @@ static inline bool sema_analyse_typedef(SemaContext *context, Decl *decl, bool *
 	// Infer the underlying type normally.
 	TypeInfo *info = decl->distinct;
 	if (!sema_resolve_type_info(context, info, RESOLVE_TYPE_DEFAULT)) return false;
-	if (!sema_resolve_type_decl(context, info->type)) return false;
 	Type *inner_type = info->type;
 	// Optional isn't allowed of course.
 	if (type_is_optional(inner_type)) RETURN_SEMA_ERROR(decl, "You cannot create a distinct type from an optional.");
@@ -1620,10 +1743,6 @@ static inline bool sema_analyse_typedef(SemaContext *context, Decl *decl, bool *
 		// Remove "alignment"
 		if (default_size == decl->alignment) decl->distinct_align = NULL;
 	}
-	if (!decl->alignment)
-	{
-		decl->alignment = type_abi_alignment(inner_type);
-	}
 	// Distinct types drop the canonical part.
 	info->type = info->type->canonical;
 	return true;
@@ -1638,8 +1757,12 @@ static inline bool sema_analyse_enum_param(SemaContext *context, Decl *param)
 	}
 	param->resolved_attributes = true;
 	param->attrs_resolved = NULL;
-	TypeInfo *type_info = type_infoptrzero(param->var.type_info);
+	TypeInfo *type_info = type_infoptr(param->var.type_info);
 	if (!sema_resolve_type_info(context, type_info, RESOLVE_TYPE_DEFAULT)) return false;
+	if (sema_resolve_storage_type(context, type_info->type) != STORAGE_NORMAL)
+	{
+		RETURN_SEMA_ERROR(type_info, "An associated value must be a runtime type, not %s.", type_invalid_storage_type_name(type_info->type));
+	}
 	ASSERT(!param->var.vararg);
 	param->type = type_info->type;
 	ASSERT(param->name);
@@ -1657,16 +1780,16 @@ static inline bool sema_analyse_enum_param(SemaContext *context, Decl *param)
 	return true;
 }
 
-static inline void sema_print_enum_to_cenum_error(SemaContext *context, Decl *decl, Expr *arg)
+static inline void sema_print_enum_to_constset_error(SemaContext *context, Decl *decl, Expr *arg)
 {
 	TypeInfo *type_info = decl->enums.type_info;
 	if (type_info->type == type_int)
 	{
-		SEMA_ERROR(arg, "Assigning a value requires the declaration of associated values for the enum. Did you perhaps want C-style enums? In that case use constdef, defined like 'constdef %s : { ... }'", decl->name);
+		SEMA_ERROR(arg, "Assigning a value requires the declaration of associated values for the enum. Did you perhaps want C-style enums? In that case use constset, defined like 'constset %s : { ... }'", decl->name);
 	}
 	else
 	{
-		SEMA_ERROR(arg, "Assigning a value requires the declaration of associated values for the enum. Did you perhaps want C-style enums? In that case use constdef, defined like 'constdef %s : %s { ... }'", decl->name, type_to_error_string(type_info->type));
+		SEMA_ERROR(arg, "Assigning a value requires the declaration of associated values for the enum. Did you perhaps want C-style enums? In that case use constset, defined like 'constset %s : %s { ... }'", decl->name, type_to_error_string(type_info->type));
 	}
 }
 static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *erase_decl)
@@ -1693,9 +1816,9 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 	DEBUG_LOG("* Enum type resolved to %s.", type->name);
 
 	Decl **associated_values = decl->enums.parameters;
-	unsigned associated_value_count = vec_size(associated_values);
+	int associated_value_count = vec_size(associated_values);
 	Decl** state = sema_decl_stack_store();
-	for (unsigned i = 0; i < associated_value_count; i++)
+	for (int i = 0; i < associated_value_count; i++)
 	{
 		Decl *value = associated_values[i];
 		switch (value->resolve_status)
@@ -1714,12 +1837,12 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 	sema_decl_stack_restore(state);
 
 	bool success = true;
-	unsigned enums = vec_size(decl->enums.values);
+	int enums = vec_size(decl->enums.values);
 	Int128 value = { 0, 0 };
 
 	Decl **enum_values = decl->enums.values;
 
-	for (unsigned i = 0; i < enums; i++)
+	for (int i = 0; i < enums; i++)
 	{
 
 		Decl *enum_value = enum_values[i];
@@ -1731,7 +1854,7 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 		{
 			if (enums == 1)
 			{
-				RETURN_SEMA_ERROR(decl, "No enum values left in enum after @if resolution, there must be at least one.");
+				RETURN_SEMA_ERROR(decl, "No enum values left in enum after @if and @feat resolution, there must be at least one.");
 			}
 			vec_erase_at(enum_values, i);
 			enums--;
@@ -1759,18 +1882,18 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 			                  i128_to_string(value, 10, type_is_signed(flat_underlying_type), false),
 			                  type_quoted_error_string(type));
 		}
-		enum_value->enum_constant.inner_ordinal = value.low;
+		enum_value->enum_constant.inner_ordinal = (int)value.low;
 
 		// Update the value
 		value.low++;
 
 		Expr **args = enum_value->enum_constant.associated;
-		unsigned arg_count = vec_size(args);
+		int arg_count = vec_size(args);
 		if (arg_count > associated_value_count)
 		{
 			if (!associated_value_count)
 			{
-				sema_print_enum_to_cenum_error(context, decl, args[0]);
+				sema_print_enum_to_constset_error(context, decl, args[0]);
 				return false;
 			}
 			RETURN_SEMA_ERROR(args[associated_value_count], "You're adding too many values, only %d associated value%s are defined for '%s'.", associated_value_count, associated_value_count != 1 ? "s" : "", decl->name);
@@ -1781,22 +1904,23 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 		}
 	}
 	decl->resolve_status = RESOLVE_DONE;
-	for (unsigned i = 0; i < associated_value_count; i++)
+	for (int i = 0; i < associated_value_count; i++)
 	{
 		Decl *param = associated_values[i];
 		if (!sema_set_alignment(context, param->type, &param->alignment, true)) return false;
 		param->resolve_status = RESOLVE_DONE;
 	}
-	for (unsigned i = 0; i < enums; i++)
+	int taddr_start = vec_size(context->compilation_unit->generated_globals);
+	for (int i = 0; i < enums; i++)
 	{
 		Decl *enum_value = enum_values[i];
 		Expr **args = enum_value->enum_constant.associated;
-		unsigned arg_count = vec_size(args);
+		int arg_count = vec_size(args);
 		if (arg_count > associated_value_count)
 		{
 			if (!associated_value_count)
 			{
-				sema_print_enum_to_cenum_error(context, decl, args[0]);
+				sema_print_enum_to_constset_error(context, decl, args[0]);
 				return false;
 			}
 			RETURN_SEMA_ERROR(args[associated_value_count], "You're adding too many values, only %d associated value%s are defined for '%s'.", associated_value_count, associated_value_count != 1 ? "s" : "", decl->name);
@@ -1805,7 +1929,7 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 		{
 			RETURN_SEMA_ERROR(enum_value, "Expected %d associated value%s for this enum value.", associated_value_count, associated_value_count != 1 ? "s" : "");
 		}
-		for (unsigned j = 0; j < arg_count; j++)
+		for (int j = 0; j < arg_count; j++)
 		{
 			Expr *arg = args[j];
 
@@ -1814,16 +1938,33 @@ static inline bool sema_analyse_enum(SemaContext *context, Decl *decl, bool *era
 			{
 				RETURN_SEMA_ERROR(arg, "Associated values must be constant expressions.");
 			}
+			sema_fold_global_init(arg);
 		}
 		enum_value->resolve_status = RESOLVE_DONE;
 	}
+	sema_fixup_global_temps_after_generation(context->compilation_unit, taddr_start, decl, false);
 	return success;
 ERR:
 	sema_decl_stack_restore(state);
 	return false;
 }
 
-static bool sema_analyse_const_enum_constant_val(SemaContext *context, Decl *decl, Type *underlying_type)
+static void sema_fixup_global_temps_after_generation(CompilationUnit *unit, int start, Decl *owner, bool writable)
+{
+	for (int i = start; i < vec_size(unit->generated_globals); i++)
+	{
+		Decl *var = unit->generated_globals[i];
+		if (var->name) continue;
+		scratch_buffer_set_extern_decl_name(owner, true);
+		scratch_buffer_printf(".$taddr%d", i - start);
+		var->name = var->extname = scratch_buffer_copy();
+		var->is_templated = owner->is_templated;
+		var->instance_id = owner->instance_id;
+		if (writable) var->var.kind = VARDECL_GLOBAL;
+	}
+}
+
+static bool sema_analyse_const_enum_constant_val(SemaContext *context, Decl *decl)
 {
 	Expr *value = decl->enum_constant.value;
 	if (!sema_analyse_expr_rhs(context, decl->type, value, false, NULL, true)) return decl_poison(decl);
@@ -1839,7 +1980,7 @@ static bool sema_analyse_const_enum_constant_val(SemaContext *context, Decl *dec
 	}
 	return true;
 }
-static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool *erase_decl)
+static inline bool sema_analyse_constset(SemaContext *context, Decl *decl, bool *erase_decl)
 {
 	if (!sema_analyse_attributes(context, decl, decl->attributes, ATTR_ENUM, erase_decl)) return decl_poison(decl);
 	if (decl_is_deprecated(decl)) context->call_env.ignore_deprecation = true;
@@ -1865,26 +2006,26 @@ static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool 
 			SEMA_ERROR(decl->enums.type_info, "No type can be inferred from the optional result.");
 			return decl_poison(decl);
 		case STORAGE_VOID:
-			SEMA_ERROR(decl->enums.type_info, "A constdef may not have a void type.");
+			SEMA_ERROR(decl->enums.type_info, "A constset may not have a void type.");
 			return decl_poison(decl);
 		case STORAGE_COMPILE_TIME:
-			SEMA_ERROR(decl->enums.type_info, "A constdef may not be %s.", type_invalid_storage_type_name(type));
+			SEMA_ERROR(decl->enums.type_info, "A constset may not be %s.", type_invalid_storage_type_name(type));
 			return decl_poison(decl);
 		case STORAGE_UNKNOWN:
-			SEMA_ERROR(decl->enums.type_info, "A constdef may not be %s, as it has an unknown size.",
+			SEMA_ERROR(decl->enums.type_info, "A constset may not be %s, as it has an unknown size.",
 				type_quoted_error_string(type));
 			return decl_poison(decl);
 	}
 
-	DEBUG_LOG("* Constdef type resolved to %s.", type->name);
+	DEBUG_LOG("* constset type resolved to %s.", type->name);
 
 	ASSERT_SPAN(decl, !decl->enums.parameters);
 
 	bool success = true;
-	unsigned enums = vec_size(decl->enums.values);
+	int enums = vec_size(decl->enums.values);
 
 	Decl **enum_values = decl->enums.values;
-	for (unsigned i = 0; i < enums; i++)
+	for (int i = 0; i < enums; i++)
 	{
 		Decl *enum_value = enum_values[i];
 
@@ -1894,7 +2035,7 @@ static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool 
 		{
 			if (enums == 1)
 			{
-				RETURN_SEMA_ERROR(decl, "No constdef values left in constdef after @if resolution, there must be at least one.");
+				RETURN_SEMA_ERROR(decl, "No constset values left in constset after @if and @feat resolution, there must be at least one.");
 			}
 			vec_erase_at(enum_values, i);
 			enums--;
@@ -1902,12 +2043,12 @@ static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool 
 			continue;
 		}
 		enum_value->type = decl->type;
-		DEBUG_LOG("* Checking constdef constant %s.", enum_value->name);
+		DEBUG_LOG("* Checking constset constant %s.", enum_value->name);
 		if (!enum_value->enum_constant.value)
 		{
 			if (!type_is_integer(flat))
 			{
-				RETURN_SEMA_ERROR(enum_value, "Constdefs with missing values must be of integer type.");
+				RETURN_SEMA_ERROR(enum_value, "Constsets with missing values must be of integer type.");
 			}
 			if (i == 0)
 			{
@@ -1924,13 +2065,15 @@ static inline bool sema_analyse_constdef(SemaContext *context, Decl *decl, bool 
 		ASSERT(enum_value->decl_kind == DECL_ENUM_CONSTANT);
 	}
 	decl->resolve_status = RESOLVE_DONE;
-	for (unsigned i = 0; i < enums; i++)
+	int taddr_start = vec_size(context->compilation_unit->generated_globals);
+	for (int i = 0; i < enums; i++)
 	{
 		Decl *enum_value = enum_values[i];
 		enum_value->resolve_status = RESOLVE_RUNNING;
-		if (!sema_analyse_const_enum_constant_val(context, enum_value, type)) return decl_poison(decl);
+		if (!sema_analyse_const_enum_constant_val(context, enum_value)) return decl_poison(decl);
 		enum_value->resolve_status = RESOLVE_DONE;
 	}
+	sema_fixup_global_temps_after_generation(context->compilation_unit, taddr_start, decl, false);
 	return success;
 }
 
@@ -1960,18 +2103,18 @@ static inline const char *method_name_by_decl(Decl *method_like)
 
 
 static bool sema_analyse_operator_common(SemaContext *context, Decl *method, TypeInfo **rtype_ptr, Decl ***params_ptr,
-                                         uint32_t parameters)
+                                         int parameters)
 {
 	Signature *signature = &method->func_decl.signature;
 	Decl **params = *params_ptr = signature->params;
-	uint32_t param_count = vec_size(params);
+	int param_count = vec_size(params);
 	if (param_count > parameters)
 	{
-		RETURN_SEMA_ERROR(params[parameters], "Too many parameters, '%s' expects only %u.", method->name, (unsigned)parameters);
+		RETURN_SEMA_ERROR(params[parameters], "Too many parameters, '%s' expects only %d.", method->name, parameters);
 	}
 	if (param_count < parameters)
 	{
-		RETURN_SEMA_ERROR(method, "Not enough parameters, '%s' requires %u.", method->name, (unsigned)parameters);
+		RETURN_SEMA_ERROR(method, "Not enough parameters, '%s' requires %d.", method->name, parameters);
 	}
 
 	if (!signature->rtype) RETURN_SEMA_ERROR(method, "The return value must be explicitly typed for '%s'.", method->name);
@@ -1987,6 +2130,14 @@ static bool sema_analyse_operator_common(SemaContext *context, Decl *method, Typ
 	return true;
 }
 
+bool sema_type_has_subscript_overloads(Type *type)
+{
+	type = type_no_optional(type)->canonical;
+	if (!type_may_have_sub_elements(type)) return false;
+	Decl *def = type->decl;
+	if (!def->method_table) return false;
+	return def->method_table->has_subscript_overloads;
+}
 
 Decl *sema_find_untyped_operator(Type *type, OperatorOverload operator_overload, Decl *skipped)
 {
@@ -2017,7 +2168,7 @@ OverloadMatch sema_find_typed_operator_type(SemaContext *context, OperatorOverlo
 	Decl *decl = declptrzero(methods->overloads[operator_overload]);
 	if (!decl) return last_match;
 	Decl **decls;
-	unsigned count;
+	int count;
 	Decl *candidate = *candidate_ref;
 	if (decl->decl_kind == DECL_DECLARRAY)
 	{
@@ -2029,7 +2180,7 @@ OverloadMatch sema_find_typed_operator_type(SemaContext *context, OperatorOverlo
 		decls = &decl;
 		count = 1;
 	}
-	for (unsigned i = 0; i < count; i++)
+	for (int i = 0; i < count; i++)
 	{
 		Decl *func = decls[i];
 		if (!sema_analyse_decl(context, func)) return OVERLOAD_MATCH_ERROR;
@@ -2096,6 +2247,7 @@ const char *operator_overload_to_string(OperatorOverload operator_overload)
 {
 	switch (operator_overload)
 	{
+		case OVERLOAD_NONE:
 		case OVERLOAD_ELEMENT_AT:
 		case OVERLOAD_ELEMENT_REF:
 		case OVERLOAD_ELEMENT_SET:
@@ -2173,9 +2325,9 @@ static inline bool sema_analyse_operator_unary(SemaContext *context, Decl *metho
 	Decl **params;
 	if (!sema_analyse_operator_common(context, method, &rtype, &params, 1)) return false;
 	if (!rtype) RETURN_SEMA_ERROR(method, "The return value must be explicitly typed for '%s'.", method->name);
-	if (rtype->type->canonical != typeget(method->func_decl.type_parent)->canonical)
+	if (rtype->type->canonical != decl_find_method_target(method)->type->canonical)
 	{
-		RETURN_SEMA_ERROR(rtype, "The return value must be %s but was %s.", type_quoted_error_string(typeget(method->func_decl.type_parent)),
+		RETURN_SEMA_ERROR(rtype, "The return value must be %s but was %s.", type_quoted_error_string(decl_find_method_target(method)->type),
 			type_quoted_error_string(rtype->type));
 	}
 	return true;
@@ -2302,6 +2454,7 @@ static bool sema_check_operator_method_validity(SemaContext *context, Decl *meth
 		case OVERLOAD_NEGATE:
 		case OVERLOAD_UNARY_MINUS:
 			return sema_analyse_operator_unary(context, method, operator);
+		case OVERLOAD_NONE:
 			UNREACHABLE
 	}
 	ASSERT_SPANF(method, false, "Method had unexpected operator %d", operator);
@@ -2316,6 +2469,11 @@ bool sema_decl_if_cond(SemaContext *context, Decl *decl)
 	if (vec_size(attr->exprs) != 1)
 	{
 		RETURN_SEMA_ERROR(attr, "Expected an argument to '@if'.");
+	}
+	if (!decl->is_templated)
+	{
+		if (compiler.build.warnings.deprecation == WARNING_ERROR) RETURN_SEMA_ERROR(attr, "Top declaration '@if' is deprecated except for generic declarations, please use '@feat' instead.");
+		SEMA_DEPRECATED(attr, "Top declaration '@if' is deprecated except for generic declarations, please use '@feat' instead.");
 	}
 	Expr *expr = attr->exprs[0];
 	context->call_env.in_if_resolution = attr->loc;
@@ -2508,7 +2666,7 @@ INLINE bool sema_analyse_operator_method(SemaContext *context, Type *parent_type
 		Decl *decl = declptrzero(methods->overloads[operator]);
 		if (!decl) goto NONE;
 		Decl **decls;
-		unsigned count;
+		int count;
 		if (decl->decl_kind == DECL_DECLARRAY)
 		{
 			decls = decl->decls;
@@ -2521,7 +2679,7 @@ INLINE bool sema_analyse_operator_method(SemaContext *context, Type *parent_type
 		}
 		OverloadType type = method->func_decl.overload_type;
 		assert(type);
-		for (unsigned i = 0; i < count; i++)
+		for (int i = 0; i < count; i++)
 		{
 			Decl *func = decls[i];
 			if (func == method) continue;
@@ -2693,8 +2851,7 @@ static inline bool type_add_method(SemaContext *context, Type *parent_type, Decl
 
 	// Attributes needs to be resolved early
 	bool erase_decl = false;
-	if (!sema_analyse_attributes(context, method, method->attributes,
-		method->decl_kind == DECL_MACRO ? ATTR_MACRO : ATTR_FUNC, &erase_decl)) return decl_poison(method);
+	if (!sema_analyse_attributes(context, method, method->attributes, method->decl_kind == DECL_MACRO ? ATTR_MACRO : ATTR_FUNC, &erase_decl)) return decl_poison(method);
 	if (erase_decl)
 	{
 		method->decl_kind = DECL_ERASED;
@@ -2826,7 +2983,28 @@ static inline Decl *sema_find_interface_for_method(SemaContext *context, Canonic
 	return first_match;
 }
 
-
+static bool sema_check_method_module_visibility(SemaContext *context, Decl *decl, Type *parent_type)
+{
+	Visibility v = decl->unit->default_visibility;
+	if (v != VISIBLE_PUBLIC && decl->visibility == v)
+	{
+		Visibility parent_visibility = type_is_user_defined(parent_type) ? parent_type->decl->visibility : VISIBLE_PUBLIC;
+		if (v > parent_visibility)
+		{
+			switch (compiler.build.warnings.method_visibility)
+			{
+				case WARNING_WARN:
+					SEMA_WARN(decl, method_visibility, "The module visibility is ignored for methods, '%s' will have the visibility of its type.", decl->name);
+					break;
+				case WARNING_ERROR:
+					RETURN_SEMA_ERROR(decl, "Methods cannot have a visibility lower than its type, which the module visibility implies here.");
+				default:
+					break;
+			}
+		}
+	}
+	return true;
+}
 /**
  * Check that an interface matches the implementing method.
  *
@@ -2854,8 +3032,8 @@ static inline bool sema_compare_method_with_interface(SemaContext *context, Decl
 
 	Decl **any_params = interface_sig.params;
 	Decl **this_params = this_sig.params;
-	unsigned any_param_count = vec_size(any_params);
-	unsigned this_param_count = vec_size(this_params);
+	int any_param_count = vec_size(any_params);
+	int this_param_count = vec_size(this_params);
 
 	// Do the param counts match?
 	if (any_param_count != this_param_count)
@@ -2917,16 +3095,16 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 	}
 
 	// Resolve the parent type.
-	TypeInfo *parent_type = type_infoptr(decl->func_decl.type_parent);
+	TypeInfo *parent_type = decl_find_method_target(decl);
 
 	ASSERT(parent_type->resolve_status == RESOLVE_DONE);
-	Type *par_type = parent_type->type->canonical;
+	Type *parent_canonical = parent_type->type->canonical;
 
 	// Resolve declaration of parent as needed.
-	if (!sema_resolve_type_decl(context, par_type)) return false;
+	if (!sema_resolve_type_decl(context, parent_canonical)) return false;
 	const char *kw = decl->name;
 	const char *errname = NULL;
-	switch (par_type->canonical->type_kind)
+	switch (parent_canonical->canonical->type_kind)
 	{
 		case TYPE_ENUM:
 			if (kw == kw_ordinal || kw == kw_description)
@@ -2935,13 +3113,13 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 				goto NOT_VALID_NAME;
 			}
 			FALLTHROUGH;
-		case TYPE_CONSTDEF:
 		case TYPE_STRUCT:
 		case TYPE_UNION:
+		case TYPE_BITSTRUCT:
 		{
-			Decl *d = sema_decl_stack_find_decl_member(context, par_type->canonical->decl, kw, FIELDS_ONLY);
+			Decl *d = sema_decl_stack_find_decl_member(context, parent_canonical->canonical->decl, kw, FIELDS_ONLY);
 			if (!decl_ok(d)) return false;
-			if (d) RETURN_SEMA_ERROR(decl, "%s already has a field with the same name.", type_quoted_error_string(par_type));
+			if (d) RETURN_SEMA_ERROR(decl, "%s already has a field with the same name.", type_quoted_error_string(parent_canonical));
 			break;
 		}
 		case TYPE_ANYFAULT:
@@ -2967,7 +3145,7 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 			}
 			break;
 		case ALL_VECTORS:
-			if (sema_kw_is_swizzle(decl->name, strlen(decl->name)))
+			if (sema_kw_is_swizzle(decl->name, (int)strlen(decl->name)))
 			{
 				RETURN_SEMA_ERROR(decl, "\"%s\" is not a valid method name for a vector, since it matches a swizzle combination.", kw);
 			}
@@ -2989,8 +3167,8 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 		case TYPE_FUNC_PTR:
 		case TYPE_POINTER:
 		case TYPE_FUNC_RAW:
-		case TYPE_BITSTRUCT:
 		case TYPE_TYPEDEF:
+		case TYPE_CONSTSET:
 			break;
 		case TYPE_TYPEID:
 			if (type_property_by_name(kw) != TYPE_PROPERTY_NONE)
@@ -3005,6 +3183,9 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 		case TYPE_WILDCARD:
 			UNREACHABLE
 	}
+
+	if (!sema_check_method_module_visibility(context, decl, parent_canonical)) return false;
+
 	Decl **params = decl->func_decl.signature.params;
 	bool is_dynamic = decl->func_decl.attr_dynamic;
 
@@ -3015,21 +3196,21 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 		ASSERT(decl->func_decl.signature.vararg_index == 0);
 		RETURN_SEMA_ERROR(decl, "The first parameter of a method must always be a regular argument, it cannot be a vaarg.");
 	}
-	if (!sema_is_valid_method_param(context, params[0], par_type, is_dynamic)) return false;
+	if (!sema_is_valid_method_param(context, params[0], parent_canonical, is_dynamic)) return false;
 
 	// Make dynamic checks.
 	if (is_dynamic)
 	{
-		if (par_type->type_kind == TYPE_INTERFACE)
+		if (parent_canonical->type_kind == TYPE_INTERFACE)
 		{
 			RETURN_SEMA_ERROR(decl, "Interfaces may not implement '@dynamic' methods, only regular methods.");
 		}
-		if (par_type == type_any)
+		if (parent_canonical == type_any)
 		{
 			RETURN_SEMA_ERROR(decl, "'any' may not implement '@dynamic' methods, only regular methods.");
 		}
 		// Retrieve the implemented method.
-		Decl *implemented_method = sema_find_interface_for_method(context, par_type, decl);
+		Decl *implemented_method = sema_find_interface_for_method(context, parent_canonical, decl);
 		if (!decl_ok(implemented_method)) return false;
 
 		// If it's implementing a method, check it.
@@ -3037,11 +3218,6 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 		{
 			ASSERT(implemented_method->resolve_status == RESOLVE_DONE);
 			if (!sema_compare_method_with_interface(context, decl, implemented_method)) return false;
-			decl->func_decl.interface_method = declid(implemented_method);
-		}
-		else
-		{
-			decl->func_decl.interface_method = 0;
 		}
 	}
 	// Is it an operator?
@@ -3049,7 +3225,7 @@ static inline bool sema_analyse_method(SemaContext *context, Decl *decl)
 	{
 		// We must resolve it here to avoid recursion.
 		decl->resolve_status = RESOLVE_DONE;
-		if (!sema_analyse_operator_method(context, par_type, decl)) return false;
+		if (!sema_analyse_operator_method(context, parent_canonical, decl)) return false;
 	}
 
 	return true;
@@ -3061,58 +3237,46 @@ static const char *attribute_domain_to_string(AttributeDomain domain)
 {
 	switch (domain)
 	{
-		case ATTR_MACRO:
-			return "macro";
-		case ATTR_LOCAL:
-			return "local variable";
-		case ATTR_BITSTRUCT:
-			return "bitstruct";
-		case ATTR_INTERFACE:
-			return "interface";
-		case ATTR_MEMBER:
-			return "member";
-		case ATTR_BITSTRUCT_MEMBER:
-			return "bitstruct member";
-		case ATTR_FUNC:
-			return "function";
-		case ATTR_PARAM:
-			return "parameter";
-		case ATTR_ENUM_VALUE:
-			return "enum value";
-		case ATTR_GLOBAL:
-			return "global variable";
-		case ATTR_ENUM:
-			return "enum";
-		case ATTR_STRUCT:
-			return "struct";
-		case ATTR_UNION:
-			return "union";
-		case ATTR_CONST:
-			return "constant";
-		case ATTR_FAULT:
-			return "faultdef";
-		case ATTR_ALIAS:
-			return "alias";
-		case ATTR_CALL:
-			return "call";
-		case ATTR_TYPEDEF:
-			return "typedef";
-		case ATTR_INTERFACE_METHOD:
-			return "interface method";
-		case ATTR_FNTYPE:
-			return "function type";
+		case ATTR_NONE:             UNREACHABLE
+		case ATTR_MACRO:            return "macro";
+		case ATTR_LOCAL:            return "local variable";
+		case ATTR_LOCAL_STATIC:     return "local static variable";
+		case ATTR_BITSTRUCT:        return "bitstruct";
+		case ATTR_INTERFACE:        return "interface";
+		case ATTR_MEMBER:           return "member";
+		case ATTR_BITSTRUCT_MEMBER: return "bitstruct member";
+		case ATTR_FUNC:             return "function";
+		case ATTR_PARAM:            return "parameter";
+		case ATTR_ENUM_VALUE:       return "enum or constset value";
+		case ATTR_GLOBAL:           return "global variable";
+		case ATTR_ENUM:             return "enum";
+		case ATTR_STRUCT:           return "struct";
+		case ATTR_UNION:            return "union";
+		case ATTR_CONST:            return "constant";
+		case ATTR_FAULT:            return "excuse";
+		case ATTR_ALIAS:            return "alias";
+		case ATTR_CALL:             return "call";
+		case ATTR_TYPEDEF:          return "typedef";
+		case ATTR_INTERFACE_METHOD: return "interface method";
+		case ATTR_FNTYPE:           return "function type";
 	}
 	UNREACHABLE
 }
 
 // Helper method
+
+/*
+ * Update the ABI on a function type or function
+ */
 INLINE bool update_abi(Decl *decl, CallABI abi)
 {
+	// If it is a function type, update the ABI on the type
 	if (decl->decl_kind == DECL_FNTYPE)
 	{
 		decl->fntype_decl.signature.abi = abi;
 		return true;
 	}
+	// Otherwise update it on the function
 	decl->func_decl.signature.abi = abi;
 	return true;
 }
@@ -3165,10 +3329,17 @@ static bool update_call_abi_from_string(SemaContext *context, Decl *decl, Expr *
 	RETURN_SEMA_ERROR(expr, "Unknown call convention, only 'cdecl', 'stdcall' and 'veccall' are supported");
 }
 
+/*
+ * Analyse an attribute which has to be an integer constant.
+ */
 INLINE bool sema_analyse_attribute_int_const(SemaContext *context, Expr *expr)
 {
 	ASSERT(expr);
+
+	// Analyse
 	if (!sema_analyse_expr_rvalue(context, expr)) return false;
+
+	// Check type, don't allow typedefs.
 	if (!sema_cast_const(expr) || !expr_is_const_int(expr) || !type_is_integer(expr->type))
 	{
 		RETURN_SEMA_ERROR(expr, "Expected an integer compile time constant value.");
@@ -3176,10 +3347,17 @@ INLINE bool sema_analyse_attribute_int_const(SemaContext *context, Expr *expr)
 	return true;
 }
 
+/*
+ * Analyse an attribute value which must be a string, no other typedef
+ */
 INLINE bool sema_analyse_attribute_string_const(SemaContext *context, Expr *expr)
 {
 	ASSERT(expr);
+
+	// Analyse
 	if (!sema_analyse_expr_rvalue(context, expr)) return false;
+
+	// Check the expression and type
 	if (!sema_cast_const(expr) || !expr_is_const_string(expr) || expr->type != type_string)
 	{
 		RETURN_SEMA_ERROR(expr, "Expected a compile time constant String.");
@@ -3198,6 +3376,24 @@ INLINE bool sema_analyse_attribute_bool_const(SemaContext *context, Expr *expr)
 	return true;
 }
 
+INLINE StackProtector stack_protector_from_string(const char *name)
+{
+	if (str_eq(name, "none")) return STACK_PROTECTOR_NONE;
+	if (str_eq(name, "basic")) return STACK_PROTECTOR_BASIC;
+	if (str_eq(name, "strong")) return STACK_PROTECTOR_STRONG;
+	if (str_eq(name, "all")) return STACK_PROTECTOR_ALL;
+	return STACK_PROTECTOR_NOT_SET;
+}
+
+INLINE StackProbe stack_probe_from_string(const char *name)
+{
+	if (str_eq(name, "none")) return STACK_PROBE_NONE;
+	if (str_eq(name, "call")) return STACK_PROBE_CALL;
+	if (str_eq(name, "inline")) return STACK_PROBE_INLINE;
+	return STACK_PROBE_NOT_SET;
+}
+
+
 /**
  * Analyse almost all attributes.
  */
@@ -3207,12 +3403,17 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 	ASSERT(type >= 0 && type < NUMBER_OF_ATTRIBUTES);
 	// NOLINTBEGIN(*.EnumCastOutOfRange)
 	static AttributeDomain attribute_domain[NUMBER_OF_ATTRIBUTES] = {
-			[ATTRIBUTE_ALIGN] = ATTR_FUNC | ATTR_CONST | ATTR_LOCAL | ATTR_GLOBAL | ATTR_BITSTRUCT | ATTR_STRUCT | ATTR_UNION | ATTR_MEMBER, // NOLINT
+			[ATTRIBUTE_ALIGN] = ATTR_FUNC | ATTR_CONST | LOCAL_VARIABLE_TYPES | ATTR_GLOBAL | ATTR_BITSTRUCT | ATTR_STRUCT | ATTR_UNION | ATTR_MEMBER, // NOLINT
 			[ATTRIBUTE_ALLOW_DEPRECATED] = ATTR_FUNC,
+			[ATTRIBUTE_ASMNAME] = ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST,
 			[ATTRIBUTE_BENCHMARK] = ATTR_FUNC,
 			[ATTRIBUTE_BIGENDIAN] = ATTR_BITSTRUCT,
 			[ATTRIBUTE_BUILTIN] = ATTR_MACRO | ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST,
 			[ATTRIBUTE_CALLCONV] = ATTR_FUNC | ATTR_INTERFACE_METHOD | ATTR_FNTYPE,
+			[ATTRIBUTE_STACKPROBE] = ATTR_FUNC | ATTR_FNTYPE,
+			[ATTRIBUTE_NOSTACKPROBE] = ATTR_FUNC | ATTR_FNTYPE,
+			[ATTRIBUTE_STACKPROTECTOR] = ATTR_FUNC | ATTR_FNTYPE,
+			[ATTRIBUTE_NOSTACKPROTECTOR] = ATTR_FUNC | ATTR_FNTYPE,
 			[ATTRIBUTE_CNAME] = ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST | USER_DEFINED_TYPES,
 			[ATTRIBUTE_COMPACT] = ATTR_STRUCT | ATTR_UNION,
 			[ATTRIBUTE_CONST] = ATTR_MACRO,
@@ -3223,9 +3424,10 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			[ATTRIBUTE_FINALIZER] = ATTR_FUNC,
 			[ATTRIBUTE_FORMAT] = ATTR_FUNC | ATTR_MACRO | ATTR_FNTYPE,
 			[ATTRIBUTE_IF] = (AttributeDomain)~(ATTR_CALL | ATTR_PARAM),
+			[ATTRIBUTE_FEAT] = (AttributeDomain)~(ATTR_CALL | ATTR_PARAM),
 			[ATTRIBUTE_INIT] = ATTR_FUNC,
 			[ATTRIBUTE_INLINE] = ATTR_FUNC | ATTR_CALL,
-			[ATTRIBUTE_JUMP] = 0, // Special, used for switch only
+			[ATTRIBUTE_JUMP] = (AttributeDomain)0, // Special, used for switch only
 			[ATTRIBUTE_LINK] = ATTR_FUNC | ATTR_MACRO | ATTR_CONST | ATTR_GLOBAL,
 			[ATTRIBUTE_LITTLEENDIAN] = ATTR_BITSTRUCT,
 			[ATTRIBUTE_LOCAL] = ATTR_FUNC | ATTR_MACRO | ATTR_GLOBAL | ATTR_CONST | USER_DEFINED_TYPES | ATTR_ALIAS | ATTR_INTERFACE,
@@ -3234,12 +3436,13 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			[ATTRIBUTE_NAKED] = ATTR_FUNC,
 			[ATTRIBUTE_NOALIAS] = ATTR_PARAM,
 			[ATTRIBUTE_NODISCARD] = CALLABLE_TYPE,
-			[ATTRIBUTE_NOINIT] = ATTR_GLOBAL | ATTR_LOCAL,
+			[ATTRIBUTE_NOINIT] = ATTR_GLOBAL | LOCAL_VARIABLE_TYPES,
 			[ATTRIBUTE_NOINLINE] = ATTR_FUNC | ATTR_CALL,
 			[ATTRIBUTE_NOPADDING] = ATTR_STRUCT | ATTR_UNION | ATTR_MEMBER,
 			[ATTRIBUTE_NORETURN] = CALLABLE_TYPE,
+			[ATTRIBUTE_NOREDZONE] = ATTR_FUNC,
 			[ATTRIBUTE_NOSANITIZE] = ATTR_FUNC,
-			[ATTRIBUTE_NOSTRIP] = ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST | EXPORTED_USER_DEFINED_TYPES,
+			[ATTRIBUTE_NOSTRIP] = ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST | EXPORTED_USER_DEFINED_TYPES | ATTR_LOCAL_STATIC,
 			[ATTRIBUTE_OBFUSCATE] = ATTR_ENUM | ATTR_FAULT,
 			[ATTRIBUTE_OPERATOR] = ATTR_MACRO | ATTR_FUNC,
 			[ATTRIBUTE_OPERATOR_R] = ATTR_MACRO | ATTR_FUNC,
@@ -3252,10 +3455,10 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			[ATTRIBUTE_PURE] = ATTR_CALL,
 			[ATTRIBUTE_REFLECT] = ATTR_FUNC | ATTR_GLOBAL | ATTR_CONST | USER_DEFINED_TYPES,
 			[ATTRIBUTE_SAFEMACRO] = ATTR_MACRO,
-			[ATTRIBUTE_SAFEINFER] = ATTR_GLOBAL | ATTR_LOCAL,
-			[ATTRIBUTE_SECTION] = ATTR_FUNC | ATTR_CONST | ATTR_GLOBAL,
-			[ATTRIBUTE_SIMD] = 0,
-			[ATTRIBUTE_TAG] = ATTR_BITSTRUCT_MEMBER | ATTR_MEMBER | USER_DEFINED_TYPES | CALLABLE_TYPE | ATTR_LOCAL | ATTR_GLOBAL,
+			[ATTRIBUTE_SAFEINFER] = ATTR_GLOBAL | LOCAL_VARIABLE_TYPES,
+			[ATTRIBUTE_SECTION] = ATTR_FUNC | ATTR_CONST | ATTR_GLOBAL | ATTR_LOCAL_STATIC,
+			[ATTRIBUTE_SIMD] = (AttributeDomain)0,
+			[ATTRIBUTE_TAG] = ATTR_BITSTRUCT_MEMBER | ATTR_MEMBER | USER_DEFINED_TYPES | CALLABLE_TYPE | LOCAL_VARIABLE_TYPES | ATTR_GLOBAL | ATTR_PARAM,
 			[ATTRIBUTE_TEST] = ATTR_FUNC,
 			[ATTRIBUTE_UNUSED] = (AttributeDomain)~(ATTR_CALL),
 			[ATTRIBUTE_USED] = (AttributeDomain)~(ATTR_CALL),
@@ -3271,11 +3474,15 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 		RETURN_SEMA_ERROR(attr, "'%s' is not a valid %s attribute.", attr->name, attribute_domain_to_string(domain));
 	}
 
-	unsigned args = vec_size(attr->exprs);
-	if (args > 1 && type != ATTRIBUTE_LINK && type != ATTRIBUTE_TAG && type != ATTRIBUTE_WASM)
+	int args = vec_size(attr->exprs);
+
+	// Check that attributes aren't more than 1 on most attributes.
+	if (args > 1 && type != ATTRIBUTE_LINK && type != ATTRIBUTE_TAG && type != ATTRIBUTE_WASM && type != ATTRIBUTE_FEAT)
 	{
 		RETURN_SEMA_ERROR(attr->exprs[1], "Too many arguments for the attribute.");
 	}
+
+	// Grab the first, because that's the common case
 	Expr *expr = args ? attr->exprs[0] : NULL;
 
 	switch (type)
@@ -3289,10 +3496,7 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			// These are pseudo-attributes and are processed separately.
 			UNREACHABLE
 		case ATTRIBUTE_DEPRECATED:
-			if (attr_data->deprecated)
-			{
-				RETURN_SEMA_ERROR(attr, "There can't be more than a single '@deprecated' tag.");
-			}
+			if (attr_data->deprecated) RETURN_SEMA_ERROR(attr, "There can't be more than a single '@deprecated' tag.");
 			// We expect an optional string.
 			attr_data->deprecated = "";
 			if (expr)
@@ -3308,17 +3512,38 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			decl->func_decl.attr_optional = true;
 			break;
 		case ATTRIBUTE_WINMAIN:
-			if (decl->name != kw_main)
-			{
-				SEMA_ERROR(attr, "'@winmain' can only be used on the 'main' function.");
-				return false;
-			}
+			if (decl->name != kw_main) RETURN_SEMA_ERROR(attr, "'@winmain' can only be used on the 'main' function.");
 			decl->func_decl.attr_winmain = true;
 			break;
 		case ATTRIBUTE_CALLCONV:
 			if (!expr) RETURN_SEMA_ERROR(decl, "Expected a string argument.");
 			if (!sema_analyse_attribute_string_const(context, expr)) return false;
 			if (!update_call_abi_from_string(context, decl, expr)) return false;
+			return true;
+		case ATTRIBUTE_STACKPROBE:
+			if (!expr) RETURN_SEMA_ERROR(attr, "Expected a string argument.");
+			if (!sema_analyse_attribute_string_const(context, expr)) return false;
+			if ((decl->func_decl.stack_probe = 1 + stack_probe_from_string(expr->const_expr.bytes.ptr)) == STACK_PROBE_NOT_SET + 1) // NOLINT
+			{
+				RETURN_SEMA_ERROR(expr, "Unknown stack probe level, only 'none', 'call' and 'inline' are supported");
+			}
+			return true;
+		case ATTRIBUTE_NOREDZONE:
+			decl->func_decl.attr_noredzone = true;
+			return true;
+		case ATTRIBUTE_NOSTACKPROBE:
+			decl->func_decl.stack_probe = STACK_PROBE_NONE + 1;
+			return true;
+		case ATTRIBUTE_STACKPROTECTOR:
+			if (!expr) RETURN_SEMA_ERROR(attr, "Expected a string argument.");
+			if (!sema_analyse_attribute_string_const(context, expr)) return false;
+			if ((decl->func_decl.stack_protector = 1+ stack_protector_from_string(expr->const_expr.bytes.ptr)) == STACK_PROTECTOR_NOT_SET + 1) // NOLINT
+			{
+				RETURN_SEMA_ERROR(expr, "Unknown stack protection level, only 'none', 'basic', 'strong' and 'all' are supported");
+			}
+			return true;
+		case ATTRIBUTE_NOSTACKPROTECTOR:
+			decl->func_decl.stack_protector = STACK_PROTECTOR_NONE + 1;
 			return true;
 		case ATTRIBUTE_BENCHMARK:
 			decl->func_decl.attr_benchmark = true;
@@ -3459,6 +3684,14 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 		case ATTRIBUTE_NOALIAS:
 			decl->var.no_alias = true;
 			break;
+		case ATTRIBUTE_FEAT:
+			switch (sema_retain_feat(attr))
+			{
+				case BOOL_ERR: return false;
+				case BOOL_FALSE: *erase_decl = true; return true;
+				case BOOL_TRUE: return true;
+			}
+			UNREACHABLE
 		case ATTRIBUTE_IF:
 			if (!expr) RETURN_SEMA_ERROR(attr, "'@if' requires a boolean argument.");
 			if (!sema_analyse_attribute_bool_const(context, expr)) return false;
@@ -3494,7 +3727,7 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 				start = 1;
 				has_link = cond->const_expr.b;
 			}
-			for (unsigned i = start; i < args; i++)
+			for (int i = start; i < args; i++)
 			{
 				Expr *string = attr->exprs[i];
 				if (!sema_analyse_expr_rvalue(context, string)) return false;
@@ -3525,6 +3758,7 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 		case ATTRIBUTE_SIMD:
 			RETURN_SEMA_ERROR(attr, "'@simd' is only allowed on typedef types.");
 		case ATTRIBUTE_SECTION:
+		case ATTRIBUTE_ASMNAME:
 		case ATTRIBUTE_CNAME:
 			if (decl->is_templated)
 			{
@@ -3535,11 +3769,23 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 				RETURN_SEMA_ERROR(attr, "'%s' requires a string argument, e.g. %s(\"foo\").", attr->name, attr->name);
 			}
 			if (!sema_analyse_attribute_string_const(context, expr)) return false;
+			if (type != ATTRIBUTE_SECTION)
+			{
+				if (!expr->const_expr.bytes.len) RETURN_SEMA_ERROR(expr, "'%s' requires a non-empty name.", attr->name);
+				if (decl->has_extname) RETURN_SEMA_ERROR(attr, "An external name is already defined, so '%s' cannot be used.", attr->name);
+			}
 			switch (type)
 			{
 				case ATTRIBUTE_SECTION:
 					if (!sema_check_section(context, attr)) return false;
 					attr_data->section = expr->const_expr.bytes.ptr;
+					break;
+				case ATTRIBUTE_ASMNAME:
+					decl->has_extname = true;
+					scratch_buffer_clear();
+					scratch_buffer_append_char(1);
+					scratch_buffer_append_len(expr->const_expr.bytes.ptr, expr->const_expr.bytes.len);
+					decl->extname = scratch_buffer_copy();
 					break;
 				case ATTRIBUTE_CNAME:
 					decl->has_extname = true;
@@ -3561,7 +3807,7 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			break;
 		case ATTRIBUTE_COMPACT:
 			decl->attr_nopadding = true;
-			decl->attr_compact = true;
+			decl->strukt.is_compact = true;
 			break;
 		case ATTRIBUTE_SAFEINFER:
 			decl->var.safe_infer = true;
@@ -3657,17 +3903,17 @@ static bool sema_analyse_attribute(SemaContext *context, ResolvedAttrData *attr_
 			decl->strukt.little_endian = true;
 			break;
 		case ATTRIBUTE_PACKED:
-			decl->is_packed = true;
+			decl->strukt.is_packed = true;
 			break;
 		case ATTRIBUTE_UNUSED:
-			if(decl->is_must_use)
+			if (decl->is_must_use)
 			{
 				RETURN_SEMA_ERROR(attr, "@unused cannot be combined with @used.");
 			}
 			decl->is_maybe_unused = true;
 			break;
 		case ATTRIBUTE_USED:
-			if(decl->is_maybe_unused)
+			if (decl->is_maybe_unused)
 			{
 				RETURN_SEMA_ERROR(attr, "@used cannot be combined with @unused.");
 			}
@@ -3721,7 +3967,7 @@ static inline bool sema_analyse_custom_attribute(SemaContext *context, ResolvedA
 
 	// Grab all the parameters to the attribute and copy them.
 	Decl **params = attr_decl->attr_decl.params;
-	unsigned param_count = vec_size(params);
+	int param_count = vec_size(params);
 	params = copy_decl_list_single(params);
 
 	// Get the arguments
@@ -3828,7 +4074,8 @@ bool sema_analyse_attributes(SemaContext *context, Decl *decl, Attr **attrs, Att
 	if (!sema_analyse_attributes_inner(context, &data, decl, attrs, domain, NULL, erase_decl)) return false;
 	if (*erase_decl) return true;
 	decl->resolved_attributes = true;
-	if (data.tags || data.deprecated || data.links || data.section || data.overload || data.wasm_module )
+	if (compiler.build.docgen) data.source = attrs;
+	if (data.tags || data.deprecated || data.links || data.section || data.overload || data.wasm_module || data.source)
 	{
 		ResolvedAttrData *copy = MALLOCS(ResolvedAttrData);
 		*copy = data;
@@ -3841,26 +4088,36 @@ bool sema_analyse_attributes(SemaContext *context, Decl *decl, Attr **attrs, Att
 	return true;
 }
 
+// Analyse @return? sections
 bool sema_analyse_optional_returns(SemaContext *context, Decl *contracts)
 {
+	// Avoid recursion.
 	if (contracts->resolve_status != RESOLVE_NOT_DONE) return true;
+
+	// Manually set it to running.
 	contracts->resolve_status = RESOLVE_RUNNING;
 
 	Decl **result = NULL;
 	FOREACH(Expr *, expr, contracts->contracts_decl.opt_returns)
 	{
+		// Case 1 "io::read!"
 		if (expr->expr_kind == EXPR_RETHROW)
 		{
 			Expr *inner = expr->rethrow_expr.inner;
-			if (!sema_analyse_expr(context, inner)) goto FAIL;
+			// Not an rvalue, so just analyse it.
+			if (!sema_analyse_expr(context, inner, EVAL_PLAIN)) goto FAIL;
 			Decl *decl;
+			// Should be a function or a function typoe
 			switch (inner->expr_kind)
 			{
 				case EXPR_IDENTIFIER:
+					// This should be a macro or a function
 					decl = inner->ident_expr;
 					break;
 				case EXPR_TYPEINFO:
 				{
+					// If it's a type, then it should be something like
+					// alias Foo = fn void?() which can have contracts.
 					Type *type = inner->type_expr->type;
 					if (type->type_kind != TYPE_ALIAS) goto IS_FAULT;
 					decl = type->decl;
@@ -3870,15 +4127,18 @@ bool sema_analyse_optional_returns(SemaContext *context, Decl *contracts)
 					break;
 				}
 				default:
-					goto IS_FAULT;;
+					goto IS_FAULT;
 			}
 			decl = decl_flatten(decl);
 			if (decl->decl_kind != DECL_FNTYPE && decl->decl_kind != DECL_FUNC && decl->decl_kind != DECL_MACRO) goto IS_FAULT;
+			// Analyse it and get its contracts
 			if (!sema_analyse_decl(context, decl)) goto FAIL;
 			DeclId contract_id = decl->docs;
 			if (!contract_id) continue;
 			Decl *sub_contracts = declptr(contract_id);
+			// No contracts -> continue
 			if (!sub_contracts->contracts_decl.opt_returns) continue;
+			// Resolve as needed, then add sub contracts.
 			switch (sub_contracts->resolve_status)
 			{
 				case RESOLVE_DONE:
@@ -3891,34 +4151,52 @@ bool sema_analyse_optional_returns(SemaContext *context, Decl *contracts)
 			continue;
 		}
 IS_FAULT:;
+		// Here we expect a fault, like `io::EOF`
 		if (!sema_analyse_expr_rvalue(context, expr)) goto FAIL;
+		// Typedef isn't ok, alias is ok.
 		if (expr->type->canonical != type_fault)
 		{
 			SEMA_ERROR(expr, "Expected a fault here.");
 			goto FAIL;
 		}
+		// Could be something that didn't return a constant fault.
 		if (!expr_is_const_fault(expr))
 		{
 			SEMA_ERROR(expr, "A constant fault is required.");
 			goto FAIL;
 		}
+		// A fault could be null, exclude that
 		Decl *decl = expr->const_expr.fault;
 		if (!decl)
 		{
 			SEMA_ERROR(expr, "A non-null fault is required.");
 			goto FAIL;
 		}
+		// Otherwise add
 		vec_add(result, decl);
 	}
 	contracts->resolve_status = RESOLVE_DONE;
 	contracts->contracts_decl.opt_returns_resolved = result;
 	return true;
 FAIL:
+	// If we fail, clear out the returns.
 	contracts->resolve_status = RESOLVE_DONE;
 	contracts->contracts_decl.opt_returns_resolved = NULL;
 	return false;
 }
 
+static inline Decl *contract_find_param_by_name(const char *name, Decl **params, Decl **extra_params)
+{
+	FOREACH(Decl *, param, params)
+	{
+		if (param && param->name == name) return param;
+	}
+	FOREACH(Decl *, param, extra_params)
+	{
+		if (param && param->name == name) return param;
+	}
+	return NULL;
+}
 static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs,
                                            Decl **params, Decl **extra_params, bool *pure_ref, bool is_raw_vaarg)
 {
@@ -3928,6 +4206,23 @@ static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs,
 	if (!sema_analyse_optional_returns(context, contracts)) return false;
 	if (contracts->contracts_decl.pure) *pure_ref = true;
 
+	FOREACH(Expr *, e, contracts->contracts_decl.requires)
+	{
+		const char *name = e->contract_expr.param.name;
+		if (!name) continue;
+		int index = -1;
+		FOREACH_IDX(i, Decl *, param, params)
+		{
+			if (param->name == name)
+			{
+				index = (int)i;
+				break;
+			}
+		}
+		if (index < 0) RETURN_SEMA_ERROR(e, "No parameter with the name '%s' could be found.", name);
+		e->contract_expr.param.found = true;
+		e->contract_expr.param.index = index;
+	}
 	FOREACH_REF(ContractParam, param_contract, contracts->contracts_decl.params)
 	{
 		if (!param_contract->name)
@@ -3947,19 +4242,11 @@ static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs,
 			va_param_found = true;
 			continue;
 		}
-		Decl *param = NULL;
-		FOREACH(Decl *, other_param, params)
+		Decl *param = contract_find_param_by_name(param_contract->name, params, extra_params);
+		if (!param)
 		{
-			param = other_param;
-			if (param && param->name == param_contract->name) goto NEXT;
+			RETURN_SEMA_ERROR(param_contract, "There is no parameter '%s', did you misspell it?", param_contract->name);
 		}
-		FOREACH(Decl *, extra, extra_params)
-		{
-			param = extra;
-			if (param && param->name == param_contract->name) goto NEXT;
-		}
-		RETURN_SEMA_ERROR(param_contract, "There is no parameter '%s', did you misspell it?", param_contract->name);
-	NEXT:;
 		Type *type = param->type;
 		if (type) type = type_flatten(type);
 		bool may_be_pointer = !type || type_is_pointer(type) || type_is_any_raw(type);
@@ -3975,6 +4262,15 @@ static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs,
 		{
 			case INOUT_ANY:
 				goto ADDED;
+			case INOUT_OWN:
+				param->var.own_param = true;
+				break;
+			case INOUT_INIT:
+				param->var.init_param = true;
+				break;
+			case INOUT_DROP:
+				param->var.drop_param = true;
+				break;
 			case INOUT_IN:
 				param->var.in_param = true;
 				break;
@@ -3988,7 +4284,7 @@ static inline bool sema_analyse_doc_header(SemaContext *context, DeclId docs,
 		}
 		if (!may_be_pointer && type->type_kind != TYPE_SLICE)
 		{
-			RETURN_SEMA_ERROR(param_contract, "'in', 'out' and 'inout' may only be added to pointers and slices.");
+			RETURN_SEMA_ERROR(param_contract, "'in', 'out', 'inout', 'init', 'drop' or 'own' may only be added to pointers and slices.");
 		}
 ADDED:;
 	}
@@ -3998,7 +4294,7 @@ ADDED:;
 static inline MainType sema_find_main_type(SemaContext *context, Signature *sig, bool is_winmain)
 {
 	Decl **params = sig->params;
-	unsigned param_count = vec_size(params);
+	int param_count = vec_size(params);
 	bool is_win32 = compiler.platform.os == OS_TYPE_WIN32;
 	Type *arg_type, *arg_type2;
 	switch (param_count)
@@ -4069,6 +4365,112 @@ static inline MainType sema_find_main_type(SemaContext *context, Signature *sig,
 		: "Expected zero or 1 parameters for main.");
 	return MAIN_TYPE_ERROR;
 
+}
+
+static inline BoolErr sema_evaluate_feature(Expr *expr)
+{
+	if (expr->expr_kind != EXPR_UNRESOLVED_IDENTIFIER)
+	{
+		RETURN_PRINT_ERROR_AT(BOOL_ERR, expr, "One or more feature names were expected here, like '@feat(MY_FEATURE)'. Arbitrary expressions are only valid when using `@if`.");
+	}
+	if (!expr->unresolved_ident_expr.is_const)
+	{
+		RETURN_PRINT_ERROR_AT(BOOL_ERR, expr, "A feature name was expected here, features are all uppercase, like 'FOO'.");
+	}
+	if (expr->unresolved_ident_expr.path)
+	{
+		RETURN_PRINT_ERROR_AT(BOOL_ERR, expr, "A feature name cannot have a path, did you want to use `@if` instead?");
+	}
+	const char *name = expr->unresolved_ident_expr.ident;
+
+	if (htable_get(&compiler.context.features, (void *)name)) return BOOL_TRUE;
+	if (htable_get(&compiler.context.feature_def_table, (void *)name) == NULL)
+	{
+		htable_set(&compiler.context.feature_def_table, (void *)name, poisoned_decl);
+		switch (compiler.build.warnings.deprecation)
+		{
+			case WARNING_NOT_SET:
+				UNREACHABLE;
+			case WARNING_SILENT:
+				break;
+			case WARNING_WARN:
+				sema_warning_at(expr->loc, "This feature has not been defined, use $featdef to define it. Checking for a feature without defining it is deprecated.");
+				break;
+			case WARNING_ERROR:
+				RETURN_PRINT_ERROR_AT(BOOL_ERR, expr, "This feature has not been defined, use $featdef to define it.");
+		}
+	}
+	return BOOL_FALSE;
+
+}
+
+static inline BoolErr sema_evaluate_feature_expression(Expr *expr)
+{
+	if (expr->expr_kind == EXPR_UNARY && expr->unary_expr.operator == UNARYOP_NOT)
+	{
+		switch (sema_evaluate_feature_expression(expr->unary_expr.expr))
+		{
+			case BOOL_ERR: return BOOL_ERR;
+			case BOOL_TRUE: return BOOL_FALSE;
+			case BOOL_FALSE: return BOOL_TRUE;
+		}
+		UNREACHABLE
+	}
+	if (expr->expr_kind == EXPR_BINARY)
+	{
+		switch (expr->binary_expr.operator)
+		{
+			case BINARYOP_BIT_AND:
+			case BINARYOP_BIT_OR:
+			{
+				BoolErr res = sema_evaluate_feature_expression(exprptr(expr->binary_expr.left));
+				if (res == BOOL_ERR) return BOOL_ERR;
+				BoolErr res2 = sema_evaluate_feature_expression(exprptr(expr->binary_expr.right));
+				if (res2 == BOOL_ERR) return BOOL_ERR;
+				if (expr->binary_expr.operator == BINARYOP_BIT_AND)
+				{
+					return res == BOOL_TRUE && res2 == BOOL_TRUE;
+				}
+				return res == BOOL_TRUE || res2 == BOOL_TRUE;
+			}
+			default:
+				break;
+		}
+	}
+	return sema_evaluate_feature(expr);
+}
+
+BoolErr sema_evaluate_feature_expr_list(Expr** exprs)
+{
+	FOREACH (Expr *, expr, exprs)
+	{
+		BoolErr res_inner = sema_evaluate_feature_expression(expr);
+		switch (res_inner)
+		{
+			case BOOL_ERR:   return BOOL_ERR;
+			case BOOL_TRUE:  return BOOL_TRUE;
+			case BOOL_FALSE: continue;
+		}
+	}
+	return BOOL_FALSE;
+}
+
+BoolErr sema_retain_feat(Attr *attr)
+{
+	ASSERT(attr->attr_kind == ATTRIBUTE_FEAT);
+	if (!vec_size(attr->exprs)) RETURN_PRINT_ERROR_AT(BOOL_ERR, attr, "'@feat' needs at least one feature to match.");
+	return sema_evaluate_feature_expr_list(attr->exprs);
+}
+
+BoolErr sema_retain_conditional_feat(Attr **attrs)
+{
+	FOREACH(Attr *, attr, attrs)
+	{
+		if (attr->attr_kind != ATTRIBUTE_FEAT) continue;
+		BoolErr result = sema_retain_feat(attr);
+		if (result != BOOL_TRUE) return result;
+	}
+	return BOOL_TRUE;
 }
 
 Decl *sema_create_runner_main(SemaContext *context, Decl *decl)
@@ -4300,8 +4702,22 @@ static inline bool sema_analyse_main_function(SemaContext *context, Decl *decl)
 		function = decl;
 		goto REGISTER_MAIN;
 	}
-	if (is_win32 && sub_type != MAIN_SUBTYPE_WINMAIN) sub_type = MAIN_SUBTYPE_WMAIN;
-	compiler.build.win.use_win_subsystem = sub_type == MAIN_SUBTYPE_WINMAIN;
+	if (is_win32)
+	{
+		if (sub_type != MAIN_SUBTYPE_WINMAIN) sub_type = MAIN_SUBTYPE_WMAIN;
+		switch (compiler.build.win.subsystem)
+		{
+			case WIN_SUBSYSTEM_DEFAULT:
+				compiler.build.win.subsystem = (sub_type == MAIN_SUBTYPE_WINMAIN) ? WIN_SUBSYSTEM_WINDOWS : WIN_SUBSYSTEM_CONSOLE;
+				break;
+			case WIN_SUBSYSTEM_WINDOWS:
+				if (sub_type != MAIN_SUBTYPE_WINMAIN) RETURN_SEMA_ERROR(decl, "The 'windows' subsystem requires a WinMain-style function.");
+				break;
+			default:
+				if (sub_type == MAIN_SUBTYPE_WINMAIN) RETURN_SEMA_ERROR(decl, "A WinMain-style function expected subsystem to be 'windows'.");
+				break;
+		}
+	}
 	function = sema_create_synthetic_main(context, decl, type, sub_type);
 	if (!decl_ok(function)) return false;
 REGISTER_MAIN:
@@ -4333,10 +4749,16 @@ static inline bool sema_analyse_func(SemaContext *context, Decl *decl, bool *era
 	{
 		RETURN_SEMA_ERROR(decl, "Test and benchmark functions may not also be marked '@init' or '@finalizer'.");
 	}
+	if (context->unit->module->is_compiler_rt)
+	{
+		if (is_init_finalizer) RETURN_SEMA_ERROR(decl, "Functions with '@init' and '@finalizer' may not be used in compiler-rt.");
+		if (decl->func_decl.attr_dynamic) RETURN_SEMA_ERROR(decl, "'@dynamic' methods may not be used in compiler-rt.");
+		if (decl->is_extern) RETURN_SEMA_ERROR(decl, "Extern functions are not allowed in compiler-rt.");
+	}
 	if (is_test || is_benchmark || is_init_finalizer)
 	{
 		ASSERT(!is_interface_method);
-		unsigned params = vec_size(sig->params);
+		int params = vec_size(sig->params);
 		if (params)
 		{
 			RETURN_SEMA_ERROR_AT(sig->params[0] ? sig->params[0]->loc : decl->loc, "%s functions may not take any parameters.",
@@ -4360,7 +4782,7 @@ static inline bool sema_analyse_func(SemaContext *context, Decl *decl, bool *era
 	}
 CHECK_DONE:
 	decl->type = type_new_func(decl, sig);
-	if (!sema_analyse_function_signature(context, decl, type_infoptrzero(decl->func_decl.type_parent), sig->abi, sig)) return decl_poison(decl);
+	if (!sema_analyse_function_signature(context, decl, decl_find_target_if_method(decl), sig->abi, sig)) return decl_poison(decl);
 	TypeInfo *rtype_info = type_infoptr(sig->rtype);
 	ASSERT(rtype_info);
 	Type *rtype = rtype_info->type->canonical;
@@ -4450,9 +4872,11 @@ ERROR:
 static bool sema_analyse_macro_method(SemaContext *context, Decl *decl)
 {
 	// Resolve the type of the method.
-	TypeInfo *parent_type_info = type_infoptr(decl->func_decl.type_parent);
+	TypeInfo *parent_type_info = decl_find_method_target(decl);
 	ASSERT(parent_type_info->resolve_status == RESOLVE_DONE);
 	Type *parent_type = parent_type_info->type->canonical;
+
+	if (!sema_check_method_module_visibility(context, decl,parent_type)) return false;
 
 	// Check the first argument.
 	Decl *first_param = decl->func_decl.signature.params[0];
@@ -4480,8 +4904,8 @@ static bool sema_analyse_macro_method(SemaContext *context, Decl *decl)
 
 INLINE bool sema_analyse_macro_body(SemaContext *context, Decl **body_parameters)
 {
-	unsigned body_param_count = vec_size(body_parameters);
-	for (unsigned i = 0; i < body_param_count; i++)
+	int body_param_count = vec_size(body_parameters);
+	for (int i = 0; i < body_param_count; i++)
 	{
 		ASSERT(body_parameters);
 		Decl *param = body_parameters[i];
@@ -4494,6 +4918,7 @@ INLINE bool sema_analyse_macro_body(SemaContext *context, Decl **body_parameters
 		{
 			RETURN_SEMA_ERROR(param->var.init_expr, "Body parameters cannot use default values.");
 		}
+		if (param->var.self_addr) RETURN_SEMA_ERROR(param, "Body parameters cannot be '&' parameters.");
 		switch (kind)
 		{
 			case VARDECL_PARAM:
@@ -4598,7 +5023,7 @@ static inline bool sema_analyse_macro(SemaContext *context, Decl *decl, bool *er
 	if (*erase_decl) return true;
 
 	Signature *sig = &decl->func_decl.signature;
-	if (!sema_analyse_signature(context, sig, type_infoptrzero(decl->func_decl.type_parent), decl)) return false;
+	if (!sema_analyse_signature(context, sig, decl_find_target_if_method(decl), decl)) return false;
 
 	DeclId body_param = decl->func_decl.body_param;
 	if (!decl->func_decl.signature.is_at_macro && body_param && !sig->is_safemacro)
@@ -4618,7 +5043,9 @@ static inline bool sema_analyse_macro(SemaContext *context, Decl *decl, bool *er
 	// Sanity check "always const"
 	if (always_const)
 	{
-		if (typeget(sig->rtype) == type_void) RETURN_SEMA_ERROR(decl, "'@const' macros may not return 'void', they should always return a constant value.");
+		Type *rtype = typeget(sig->rtype);
+		if (rtype == type_void) RETURN_SEMA_ERROR(decl, "'@const' macros may not return 'void', they should always return a constant value.");
+		if (rtype && type_no_optional(rtype) == type_void) RETURN_SEMA_ERROR(decl, "'@const' macros may not return 'void?', they should always return a constant value.");
 		if (body_parameters) RETURN_SEMA_ERROR(decl, "'@const' macros cannot have body parameters.");
 		Ast *body = astptr(decl->func_decl.body);
 		ASSERT(body->ast_kind == AST_COMPOUND_STMT);
@@ -4648,7 +5075,7 @@ static bool sema_analyse_attributes_for_var(SemaContext *context, Decl *decl, bo
 			domain = ATTR_PARAM;
 			break;
 		default:
-			domain = ATTR_LOCAL;
+			domain = decl->var.is_static ? ATTR_LOCAL_STATIC : ATTR_LOCAL;
 			break;
 	}
 	if (!sema_analyse_attributes(context, decl, decl->attributes, domain, erase_decl)) return decl_poison(decl);
@@ -4660,7 +5087,7 @@ static bool sema_type_is_valid_size(SemaContext *context, Type *type, SourceLocI
 RETRY:
 	if (size.high || size.low > (uint64_t)MAX_TYPE_SIZE)
 	{
-		RETURN_SEMA_ERROR_AT(loc, "This type would exceed max type size of %u GB.", MAX_TYPE_SIZE >> 30);
+		RETURN_SEMA_ERROR_AT(loc, "This type would exceed max type size of %d GB.", (int)(MAX_TYPE_SIZE >> 30));
 	}
 	switch (type->type_kind)
 	{
@@ -4696,7 +5123,7 @@ RETRY:
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 		case TYPE_SLICE:
 			size = i128_mult64(size, type_size(type));
 			break;
@@ -4708,7 +5135,7 @@ RETRY:
 	}
 	if (size.high || size.low > (uint64_t)MAX_TYPE_SIZE)
 	{
-		RETURN_SEMA_ERROR_AT(loc, "This type would exceed max type size of %u GB.", MAX_TYPE_SIZE >> 30);
+		RETURN_SEMA_ERROR_AT(loc, "This type would exceed max type size of %d GB.", (int)(MAX_TYPE_SIZE >> 30));
 	}
 	return true;
 }
@@ -4754,30 +5181,31 @@ INLINE void sema_error_not_constant(SemaContext *context, Decl *target, Expr *in
 	SEMA_ERROR(init, "Expected a compile time constant value assigned to %s.", target->name);
 
 }
+
 /**
  * Analyse $foo and $Foo variables.
  */
 bool sema_analyse_var_decl_ct(SemaContext *context, Decl *decl, bool *check_defined)
 {
 	Expr *init;
-	ASSERT(decl->decl_kind == DECL_VAR && "Should only be called on variables.");
+	ASSERT_SPAN(decl, decl->decl_kind == DECL_VAR && "Should only be called on variables.");
 
 	// Grab the optional type_info.
 	TypeInfo *type_info = vartype(decl);
 	switch (decl->var.kind)
 	{
 		case VARDECL_LOCAL_CT_TYPE:
-			// Locally declared compile time type.
+			// Locally declared compile time type, like $Foo
 			if (type_info)
 			{
 				SEMA_ERROR(type_info, "Compile time type variables may not have a type.");
 				goto FAIL;
 			}
 			// Check initialization.
-			if ((init = decl->var.init_expr))
+			if ((init = decl->var.init_expr)) // NOLINT
 			{
 				// Try to fold any constant into an lvalue.
-				if (!sema_analyse_expr(context, init)) goto FAIL;
+				if (!sema_analyse_expr(context, init, EVAL_PLAIN)) goto FAIL;
 
 				if (init->expr_kind == EXPR_TYPEINFO)
 				{
@@ -4836,7 +5264,7 @@ bool sema_analyse_var_decl_ct(SemaContext *context, Decl *decl, bool *check_defi
 					decl->type = init->type;
 				}
 				// Check that it is constant.
-				if (!expr_is_runtime_const(init))
+				if (!sema_cast_const(init) && !expr_is_runtime_const(init))
 				{
 					if (check_defined) goto FAIL_CHECK;
 					sema_error_not_constant(context, decl, init);
@@ -4845,7 +5273,7 @@ bool sema_analyse_var_decl_ct(SemaContext *context, Decl *decl, bool *check_defi
 				break;
 			}
 			// If we don't have a type, resolve the expression.
-			if ((init = decl->var.init_expr))
+			if ((init = decl->var.init_expr)) // NOLINT
 			{
 				if (init->expr_kind == EXPR_TYPEINFO)
 				{
@@ -4854,12 +5282,26 @@ bool sema_analyse_var_decl_ct(SemaContext *context, Decl *decl, bool *check_defi
 					goto FAIL;
 				}
 				if (!sema_analyse_expr_rvalue(context, init)) goto FAIL;
+
 				// Check it is constant.
-				if (!expr_is_runtime_const(init))
+				if (!sema_cast_const(init) && !expr_is_runtime_const(init))
 				{
 					if (check_defined) goto FAIL_CHECK;
 					sema_error_not_constant(context, decl, init);
 					goto FAIL;
+				}
+				switch (sema_resolve_storage_type(context, init->type))
+				{
+					case STORAGE_ERROR:
+						return false;
+					case STORAGE_NORMAL:
+					case STORAGE_COMPILE_TIME:
+					case STORAGE_UNKNOWN:
+						break;
+					case STORAGE_WILDCARD:
+						RETURN_SEMA_ERROR(init, "This expression has an unknown type.");
+					case STORAGE_VOID:
+						RETURN_SEMA_ERROR(init, "This expression is not a real value, so you cannot assign it to a compile time variable.");
 				}
 				// Update the type.
 				decl->type = init->type;
@@ -4941,6 +5383,11 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 		decl->resolve_status = RESOLVE_DONE;
 		return true;
 	}
+	if (context->unit->module->is_compiler_rt)
+	{
+		if (decl->var.is_threadlocal) RETURN_SEMA_ERROR(decl, "Thread locals may not be used in compiler-rt.");
+		if (decl->is_extern) RETURN_SEMA_ERROR(decl, "Extern globals are not allowed in compiler-rt.");
+	}
 
 	if (is_global)
 	{
@@ -4978,6 +5425,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 		}
 		if (!sema_analyse_expr_rvalue(context, init_expr)) return false;
 		if (check_defined || global_level_var || !type_is_aggregate(init_expr->type)) sema_cast_const(init_expr);
+		if (global_level_var) sema_fold_global_init(init_expr);
 		if (global_level_var && !expr_is_runtime_const(init_expr))
 		{
 			if (check_defined) return *check_defined = true, false;
@@ -5040,7 +5488,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 		sema_display_deprecated_warning_on_use(context, type->decl, type_info->loc);
 	}
 	Type *init_type;
-	if (decl->var.no_init && (init_type = type_is_must_init(type)) != NULL)
+	if (decl->var.no_init && (init_type = type_is_must_init(type)) != NULL) // NOLINT
 	{
 		if (init_type == type->canonical)
 		{
@@ -5063,7 +5511,6 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 	if (decl->var.init_expr)
 	{
 		Expr *init = decl->var.init_expr;
-
 		if (!infer_len)
 		{
 			// Pre resolve to avoid problem with recursive definitions.
@@ -5075,6 +5522,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 
 		CallEnvKind env_kind = context->call_env.kind;
 		if (is_static) context->call_env.kind = CALL_ENV_FUNCTION_STATIC;
+		int taddr_start = vec_size(context->compilation_unit->generated_globals);
 		decl->in_init = true;
 
 		Decl *generic = declptrzero(type_find_generic(decl->type));
@@ -5089,6 +5537,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 		if (!success && check_defined) return false;
 		decl->in_init = false;
 		context->call_env.kind = env_kind;
+		sema_fixup_global_temps_after_generation(context->compilation_unit, taddr_start, decl, decl->var.kind != VARDECL_CONST);
 		if (infer_len)
 		{
 			if (!success) return decl_poison(decl);
@@ -5107,6 +5556,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 		}
 		if (!success) goto EXIT_OK;
 		if (global_level_var || !type_is_aggregate(init->type)) sema_cast_const(init);
+		if (global_level_var) sema_fold_global_init(init);
 		if (expr_is_const(init))
 		{
 			init->const_expr.is_hex = false;
@@ -5117,8 +5567,7 @@ static bool sema_analyse_var_decl(SemaContext *context, Decl *decl, bool local, 
 	// Patch the external name for local consts and static variables.
 	if ((decl->var.kind == VARDECL_CONST || is_static) && !decl->extname && context->call_env.kind == CALL_ENV_FUNCTION)
 	{
-		scratch_buffer_clear();
-		scratch_buffer_append(context->call_env.current_function->name);
+		scratch_buffer_set_extern_decl_name(context->call_env.current_function, true);
 		scratch_buffer_append_char('.');
 		scratch_buffer_append(decl->name);
 		decl->extname = scratch_buffer_copy();
@@ -5149,8 +5598,8 @@ static inline bool sema_analyse_attribute_decl(SemaContext *context, SemaContext
 	if (*erase_decl) return true;
 
 	Decl **params = decl->attr_decl.params;
-	unsigned param_count = vec_size(params);
-	for (unsigned i = 0; i < param_count; i++)
+	int param_count = vec_size(params);
+	for (int i = 0; i < param_count; i++)
 	{
 		Decl *param = params[i];
 		if (param->var.kind != VARDECL_PARAM) RETURN_SEMA_ERROR(param, "Expected a simple replacement parameter e.g. 'val' here.");
@@ -5174,15 +5623,8 @@ static inline bool char_first_is_upper(const char *c)
 	return char_is_upper(*c);
 }
 
-static inline bool sema_analyse_alias(SemaContext *context, Decl *decl, bool *erase_decl)
+static bool check_valid_symbol_match(SemaContext *context, bool was_constant, Expr *expr, Decl *decl)
 {
-	if (!sema_analyse_attributes(context, decl, decl->attributes, ATTR_ALIAS, erase_decl)) return decl_poison(decl);
-	if (decl_is_deprecated(decl)) context->call_env.ignore_deprecation = true;
-
-	if (*erase_decl) return true;
-
-	Expr *expr = decl->define_decl.alias_expr;
-	if (!sema_analyse_expr(context, expr)) return false;
 	if (expr->expr_kind == EXPR_TYPEINFO)
 	{
 		RETURN_SEMA_ERROR(decl, "To alias a type, the alias name must start with uppercase and contain at least one lowercase letter.");
@@ -5191,31 +5633,73 @@ static inline bool sema_analyse_alias(SemaContext *context, Decl *decl, bool *er
 	{
 		RETURN_SEMA_ERROR(expr, "A global variable or function name was expected here.");
 	}
+	if (char_first_is_upper(expr->ident_expr->name))
+	{
+		if (!was_constant)
+		{
+			RETURN_SEMA_ERROR(expr, "An alias starting with a lowercase letter is expected to alias a non-constant. "
+						"If you want to alias a constant, make sure the "
+						"alias name is all uppercase letters.", decl->name);
+
+		}
+	}
+	else if (was_constant)
+	{
+		RETURN_SEMA_ERROR(decl, "An uppercase alias is expected to alias a constant. "
+						"If you want to alias a non-constant, make sure the alias name "
+						"starts with a lower case letter.");
+	}
+	return true;
+}
+
+static inline bool sema_analyse_alias(SemaContext *context, Decl *decl, bool *erase_decl)
+{
+	if (!sema_analyse_attributes(context, decl, decl->attributes, ATTR_ALIAS, erase_decl)) return decl_poison(decl);
+	if (decl_is_deprecated(decl)) context->call_env.ignore_deprecation = true;
+
+	if (*erase_decl) return true;
+	bool was_constant = char_first_is_upper(decl->name);
+	Expr *expr = decl->define_decl.alias_expr;
+	while (expr->expr_kind == EXPR_TERNARY && expr->ternary_expr.then_expr)
+	{
+		Expr *cond = exprptr(expr->ternary_expr.cond);
+		CondResult res = COND_FALSE;
+		Expr *then = exprptr(expr->ternary_expr.then_expr);
+		Expr *els = exprptr(expr->ternary_expr.else_expr);
+		if (!sema_analyse_cond_expr(context, cond, &res)) return false;
+		bool is_const = expr->ternary_expr.is_const;
+		switch (res)
+		{
+			case COND_MISSING:
+				if (is_const)
+				{
+					RETURN_SEMA_ERROR(cond, "When using '\?\?\?' the cond expression must evaluate to a constant.");
+				}
+				RETURN_SEMA_ERROR(expr, "This is not a compile time constant");
+			case COND_FALSE:
+				if (!is_const)
+				{
+					if (!sema_analyse_expr(context, then, EVAL_PLAIN) || !check_valid_symbol_match(context, was_constant, then, decl)) return false;
+				}
+				expr = els;
+				break;
+			case COND_TRUE:
+				if (!is_const)
+				{
+					if (!sema_analyse_expr(context, els, EVAL_PLAIN) || !check_valid_symbol_match(context, was_constant, els, decl)) return false;
+				}
+				expr = then;
+				break;
+		}
+	}
+	if (!sema_analyse_expr(context, expr, EVAL_PLAIN)) return false;
+	if (!check_valid_symbol_match(context, was_constant, expr, decl)) return false;
 	Decl *symbol = expr->ident_expr;
 	while (true)
 	{
 		if (!sema_analyse_decl(context, symbol)) return false;
 		if (symbol->decl_kind != DECL_ALIAS) break;
 		symbol = symbol->define_decl.alias;
-	}
-	bool should_be_const = char_first_is_upper(decl->name);
-	if (should_be_const)
-	{
-		if (!char_first_is_upper(symbol->name))
-		{
-			RETURN_SEMA_ERROR(decl, "An uppercase alias is expected to alias a constant. "
-									"If you want to alias a non-constant, make sure the alias name "
-									"starts with a lower case letter.");
-		}
-	}
-	else
-	{
-		if (char_first_is_upper(symbol->name))
-		{
-			RETURN_SEMA_ERROR(expr, "An alias starting with a lowercase letter is expected to alias a non-constant. "
-			                        "If you want to alias a constant, make sure the "
-									"alias name is all uppercase letters.", decl->name);
-		}
 	}
 	if (symbol->name[0] == '@' && decl->name[0] != '@')
 	{
@@ -5226,11 +5710,6 @@ static inline bool sema_analyse_alias(SemaContext *context, Decl *decl, bool *er
 	if (symbol->visibility == VISIBLE_LOCAL && decl->visibility < VISIBLE_LOCAL)
 	{
 		RETURN_SEMA_ERROR(decl, "A local symbol like '%s' may not be aliased to 'private' or 'public' visibility, please change it to at least be '@private'", symbol->name);
-	}
-	// If the symbol is more hidden than the alias, then we must increase the visibility.
-	if (decl_is_externally_visible(decl) && !decl_is_externally_visible(symbol))
-	{
-		symbol->is_external_visible = true;
 	}
 	return true;
 }
@@ -5255,7 +5734,7 @@ RETRY:
 			return true;
 		case TYPE_FUNC_RAW:
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		case TYPE_BITSTRUCT:
@@ -5295,7 +5774,8 @@ INLINE Decl *type_is_possible_template(SemaContext *context, TypeInfo *type_info
 }
 bool sema_analyse_method_register(SemaContext *context, Decl *method)
 {
-	TypeInfo *parent_type_info = type_infoptr(method->func_decl.type_parent);
+	TypeInfo *parent_type_info = decl_find_method_target(method);
+	// Maybe check if method->is_templated happens
 	Decl *decl = method->is_templated ? NULL : type_is_possible_template(context, parent_type_info);
 	if (decl)
 	{
@@ -5303,6 +5783,18 @@ bool sema_analyse_method_register(SemaContext *context, Decl *method)
 		vec_add(generic_section->generic_decl.decls, method);
 		method->is_template = true;
 		method->generic_id = decl->generic_id;
+
+		if (generic_section->generic_decl.instances)
+		{
+			Decl *instance = generic_section->generic_decl.instances[0];
+			if (!instance->instance_decl.generated_decls) return false;
+			instance->instance_decl.generated_decls = NULL;
+			const char *decl_string = span_to_string(parent_type_info->loc);
+			RETURN_SEMA_ERROR(instance,
+				"Instantiation of the generic type '%s' happens before methods are "
+				"registered, please try to rearrange the instantiation order.",
+				decl_string);
+		}
 		return false;
 	}
 	if (!sema_resolve_type_info(context, parent_type_info, method->decl_kind == DECL_MACRO ? RESOLVE_TYPE_MACRO_METHOD : RESOLVE_TYPE_FUNC_METHOD)) return false;
@@ -5314,7 +5806,8 @@ bool sema_analyse_method_register(SemaContext *context, Decl *method)
 		RETURN_SEMA_ERROR(parent_type_info, "Methods can not be associated with '%s'", type_to_error_string(parent_type));
 	}
 
-	return type_add_method(context, parent_type->canonical, method);
+	if (!type_add_method(context, parent_type->canonical, method)) return false;
+	return method->decl_kind != DECL_ERASED;
 }
 
 bool sema_compare_weak_decl(SemaContext *context, Decl *replaced, Decl *replacement)
@@ -5428,8 +5921,8 @@ bool sema_analyse_decl(SemaContext *context, Decl *decl)
 		case DECL_ENUM:
 			if (!sema_analyse_enum(context, decl, &erase_decl)) goto FAILED;
 			break;
-		case DECL_CONSTDEF:
-			if (!sema_analyse_constdef(context, decl, &erase_decl)) goto FAILED;
+		case DECL_CONSTSET:
+			if (!sema_analyse_constset(context, decl, &erase_decl)) goto FAILED;
 			break;
 		case DECL_FAULT:
 			if (!sema_analyse_fault(context, decl, &erase_decl)) goto FAILED;

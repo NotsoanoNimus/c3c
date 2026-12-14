@@ -12,27 +12,27 @@
 
 static bool cpu_features_contains(CpuFeatures *cpu_features, int feature);
 static ObjectFormatType object_format_from_os(OsType os, ArchType arch_type);
-static unsigned arch_pointer_bit_width(OsType os, ArchType arch);
-static unsigned arch_int_register_bit_width(OsType os, ArchType arch);
+static int arch_pointer_bit_width(OsType os, ArchType arch);
+static int arch_int_register_bit_width(OsType os, ArchType arch);
 static ArchType arch_from_llvm_string(StringSlice slice);
 static EnvironmentType environment_type_from_llvm_string(StringSlice env);
 static bool arch_is_supported(ArchType arch);
-static unsigned os_target_c_type_bits(OsType os, ArchType arch, CType type);
-static AlignData os_target_alignment_of_int(OsType os, ArchType arch, uint32_t bits);
-static AlignData os_target_alignment_of_float(OsType os, ArchType arch, uint32_t bits);
+static int os_target_c_type_bits(OsType os, ArchType arch, CType type);
+static AlignData os_target_alignment_of_int(OsType os, ArchType arch, int bits);
+static AlignData os_target_alignment_of_float(OsType os, ArchType arch, int bits);
 static OsType os_from_llvm_string(StringSlice string);
-static VendorType vendor_from_llvm_string(StringSlice string);
-static unsigned os_target_supports_int128(OsType os, ArchType arch);
-static unsigned os_target_supports_float16(OsType os, ArchType arch);
-static unsigned os_target_supports_float128(OsType os, ArchType arch);
-static unsigned os_target_supports_vec(OsType os, ArchType arch, int bits, bool is_int);
+static VendorType vendor_from_llvm_string(StringSlice slice);
+static int os_target_supports_int128(OsType os, ArchType arch);
+static int os_target_supports_float16(OsType os, ArchType arch);
+static int os_target_supports_vec(OsType os, ArchType arch, int bits, bool is_int);
 static void x86_features_from_host(CpuFeatures *cpu_features);
 static void x86_features_add_feature(CpuFeatures *cpu_features, X86Feature feature);
 static void cpu_features_add_feature_single(CpuFeatures *cpu_features, int feature);
 static void cpu_features_set_to_features(CpuFeatures enabled_features, CpuFeatures cpu_defaults, const bool *skip, const char *list[], int last);
 static void update_cpu_features(const char *features, CpuFeatures *cpu_features, const char **feature_names, int feature_count);
 
-const CpuFeatures cpu_feature_zero = { { 0, 0} };
+static const CpuFeatures cpu_feature_zero = { { 0 } };
+static_assert(X86_FEATURE_LAST < CPU_FEATURE_WORDS * 64, "Too many x86 features for CpuFeatures");
 
 static const char *wasm_feature_name[] = {
 	[WASM_FEAT_BULK_MEMORY] = "bulk-memory",
@@ -43,7 +43,8 @@ static const char *wasm_feature_name[] = {
 	[WASM_FEAT_NONTRAPPING_FPTORINT] = "nontrapping-fptoint",
 	[WASM_FEAT_REFERENCE_TYPES] = "reference-types",
 	[WASM_FEAT_SIGN_EXT] = "sign-ext",
-	[WASM_FEAT_ATOMICS] = "atomics"
+	[WASM_FEAT_ATOMICS] = "atomics",
+	[WASM_FEAT_SIMD128] = "simd128"
 };
 
 static const char *arm_feature_name[] = {
@@ -153,6 +154,7 @@ static const char *x86_feature_name[] = {
 	[X86_FEAT_AVX5124FMAPS] = "avx5124fmaps",
 	[X86_FEAT_AVX512VPOPCNTDQ] = "avx512vpopcntdq",
 	[X86_FEAT_AVX512VBMI2] = "avx512vbmi2",
+	[X86_FEAT_AVX512BMM] = "avx512bmm",
 	[X86_FEAT_GFNI] = "gfni",
 	[X86_FEAT_VPCLMULQDQ] = "vpclmulqdq",
 	[X86_FEAT_AVX512VNNI] = "avx512vnni",
@@ -237,7 +239,7 @@ static const char *x86_feature_name[] = {
 	[X86_FEAT_SOFT_FLOAT] = "soft-float",
 };
 
-int target_alloca_addr_space()
+int target_alloca_addr_space(void)
 {
 	return compiler.platform.alloca_address_space;
 }
@@ -250,6 +252,11 @@ bool os_is_apple(OsType os_type)
 {
 	return os_type == OS_TYPE_TVOS || os_type == OS_TYPE_WATCHOS ||
 		   os_type == OS_TYPE_MACOSX || os_type == OS_TYPE_IOS;
+}
+
+bool os_is_bsd(OsType os_type)
+{
+	return os_type == OS_TYPE_FREEBSD || os_type == OS_TYPE_OPENBSD || os_type == OS_TYPE_NETBSD;
 }
 
 bool arch_is_wasm(ArchType type)
@@ -298,7 +305,7 @@ static AlignSize os_arch_max_alignment_of_vector(OsType os, ArchType arch, Envir
 	return 0;
 }
 
-static AlignSize os_arch_max_alignment_of_tls(OsType os, ArchType arch, EnvironmentType type)
+static AlignSize os_arch_max_alignment_of_tls(OsType os, ArchType arch, EnvironmentType type UNUSED)
 {
 	switch (arch)
 	{
@@ -320,7 +327,6 @@ static bool os_target_use_thread_local(OsType os)
 	switch (os)
 	{
 		case OS_UNSUPPORTED:
-			return false;
 		case OS_TYPE_UNKNOWN:
 		case OS_TYPE_NONE:
 			return false;
@@ -368,8 +374,8 @@ static bool os_target_signed_c_char_type(OsType os, ArchType arch)
 
 static inline void target_setup_aarch64_abi(void)
 {
-	compiler.platform.aarch.is_darwin = os_is_apple(compiler.platform.os);
-	compiler.platform.aarch.is_win32 = compiler.platform.os == OS_TYPE_WIN32;
+	compiler.platform.aarch64.is_darwin_pcs = os_is_apple(compiler.platform.os);
+	compiler.platform.aarch64.is_aapcs = !compiler.platform.aarch64.is_darwin_pcs && compiler.platform.os != OS_TYPE_WIN32;
 	compiler.platform.abi = ABI_AARCH64;
 	// TODO improve Aarch64 functionality support.
 	CpuFeatures features = cpu_feature_zero;
@@ -380,6 +386,7 @@ static inline void target_setup_aarch64_abi(void)
 	cpu_features_add_feature_single(&features, AARCH64_FEAT_NEON);
 	update_cpu_features(compiler.build.cpu_flags, &features, aarch64_feature_name, AARCH64_FEATURE_LAST);
 	cpu_features_set_to_features(features, cpu_feature_zero, NULL, aarch64_feature_name, AARCH64_FEATURE_LAST);
+	compiler.platform.width_vector = cpu_features_contains(&features, AARCH64_FEAT_NEON) ? 128 : 0;
 }
 
 static inline void target_setup_arm_abi(void)
@@ -405,6 +412,7 @@ static inline void target_setup_arm_abi(void)
 
 	update_cpu_features(compiler.build.cpu_flags, &features, arm_feature_name, ARM_FEAT_LAST);
 	cpu_features_set_to_features(features, cpu_feature_zero, NULL, arm_feature_name, ARM_FEAT_LAST);
+	compiler.platform.width_vector = cpu_features_contains(&features, ARM_FEAT_NEON) ? 128 : 0;
 	if (compiler.platform.object_format == OBJ_FORMAT_MACHO)
 	{
 		if (compiler.platform.environment_type == ENV_TYPE_EABI
@@ -512,40 +520,22 @@ static inline void target_setup_x86_abi(BuildTarget *target)
 
 static void cpu_features_add_feature_single(CpuFeatures *cpu_features, int feature)
 {
-	if (feature < 64)
-	{
-		cpu_features->bits[0] |= 1ULL << feature;
-	}
-	else
-	{
-		cpu_features->bits[1] |= 1ULL << (feature - 64);
-	}
+	cpu_features->bits[feature / 64] |= 1ULL << (feature % 64);
 }
 
 
-static X86Feature x86feature_from_string(const char *str)
+static X86Feature x86feature_from_slice(StringSlice slice)
 {
 	for (int i = 0; i <= X86_FEATURE_LAST; i++)
 	{
-		const char *feature = x86_feature_name[i];
-		for (int j = 0;; j++)
-		{
-			char c = str[j];
-			if (feature[j] != c) goto NEXT;
-			if (c == 0) return i;
-		}
-		NEXT:;
+		if (slice_strcmp(slice, x86_feature_name[i])) return i;
 	}
 	return -1;
 }
 
 static bool cpu_features_contains(CpuFeatures *cpu_features, int feature)
 {
-	if (feature < 64)
-	{
-		return !!((cpu_features->bits[0]) & (1ULL << feature));
-	}
-	return !!((cpu_features->bits[1]) & (1ULL << (feature - 64)));
+	return !!(cpu_features->bits[feature / 64] & (1ULL << (feature % 64)));
 }
 
 static CpuFeatures x86_features_from_cpu(X86CpuSet set)
@@ -616,7 +606,7 @@ static void cpu_features_set_to_features(CpuFeatures enabled_features, CpuFeatur
 		scratch_buffer_append(list[i]);
 		scratch_buffer_append_char(',');
 	}
-	if (scratch_buffer.len > 0) scratch_buffer_delete(1);
+	if (scratch_buffer_len()) scratch_buffer_delete(1);
 	compiler.platform.features = scratch_buffer_copy();
 }
 
@@ -730,9 +720,10 @@ static void x86_features_add_feature(CpuFeatures *cpu_features, X86Feature featu
 		case X86_FEAT_AVX512VBMI2:
 		case X86_FEAT_AVX512BITALG:
 		case X86_FEAT_AVX512BF16:
+		case X86_FEAT_AVX512BMM:
 			x86_features_add_feature(cpu_features, X86_FEAT_AVX512BW);
 			return;
-		case X86_FEAT_AVX5124VNNIW:
+		case X86_FEAT_AVX5124VNNIW: // NOLINT
 		case X86_FEAT_AVX5124FMAPS:
 			// Not implemented in LLVM
 			return;
@@ -836,14 +827,7 @@ static void x86_features_add_feature(CpuFeatures *cpu_features, X86Feature featu
 
 static void cpu_features_remove_feature(CpuFeatures *cpu_features, int feature)
 {
-	if (feature < 64)
-	{
-		cpu_features->bits[0] &= ~(1ULL << feature);
-	}
-	else
-	{
-		cpu_features->bits[1] &= ~(1ULL << (feature - 64));
-	}
+	cpu_features->bits[feature / 64] &= ~(1ULL << (feature % 64));
 }
 
 static void x64features_limit_from_capability(CpuFeatures *cpu_features, X86VectorCapability capability)
@@ -907,6 +891,7 @@ static void x64features_limit_from_capability(CpuFeatures *cpu_features, X86Vect
 			cpu_features_remove_feature(cpu_features, X86_FEAT_AVX10_1_512);
 			cpu_features_remove_feature(cpu_features, X86_FEAT_AVX10_1_256);
 			cpu_features_remove_feature(cpu_features, X86_FEAT_USERMSR);
+			cpu_features_remove_feature(cpu_features, X86_FEAT_AVX512BMM);
 			break;
 		case X86VECTOR_CPU:
 		case X86VECTOR_DEFAULT:
@@ -947,34 +932,35 @@ static void x86_features_from_host(CpuFeatures *cpu_features)
 	INFO_LOG("Detected the following host features: %s", features);
 	INFO_LOG("For %s", LLVMGetHostCPUName());
 
-	char *tok = strtok(features, ",");
+	StringSlice features_slice = slice_from_string(features);
 	*cpu_features = cpu_feature_zero;
-	while (tok != NULL)
+	while (features_slice.len)
 	{
-		if (tok[0] == '-')
+		StringSlice token = slice_next_token(&features_slice, ',');
+		if (!token.len) continue;
+		StringSlice feature = { token.ptr + 1, token.len - 1 };
+		if (token.ptr[0] == '-')
 		{
-			int i = x86feature_from_string(&tok[1]);
+			int i = x86feature_from_slice(feature);
 			if (i < 0)
 			{
-				if (debug_log || PRERELEASE) printf("WARNING, unknown feature %s - skipping\n", &tok[1]);
-				goto NEXT;
+				if (debug_log || PRERELEASE) printf("WARNING, unknown feature %.*s - skipping\n", (int)feature.len, feature.ptr);
+				continue;
 			}
 			cpu_features_remove_feature(cpu_features, (X86Feature)i);
 		}
-		else if (tok[0] == '+')
+		else if (token.ptr[0] == '+')
 		{
-			int i = x86feature_from_string(&tok[1]);
+			int i = x86feature_from_slice(feature);
 			if (i < 0)
 			{
 				// Ignore "64bit"
-				if (strlen(&tok[1]) == 5 && memcmp(&tok[1], "64bit", 5) == 0) goto NEXT;
-				if (debug_log || PRERELEASE) printf("WARNING, unknown feature %s - skipping\n", &tok[1]);
-				goto NEXT;
+				if (slice_strcmp(feature, "64bit")) continue;
+				if (debug_log || PRERELEASE) printf("WARNING, unknown feature %.*s - skipping\n", (int)feature.len, feature.ptr);
+				continue;
 			}
 			x86_features_add_feature(cpu_features, (X86Feature)i);
 		}
-		NEXT:
-		tok = strtok(NULL, ",");
 	}
 	LLVMDisposeMessage(features);
 #else
@@ -1062,10 +1048,56 @@ static void x86features_from_cpu(CpuFeatures *cpu_features, X86CpuSet cpu_set)
 	UNREACHABLE_VOID
 }
 
+void print_x86cpu_options(void)
+{
+	for (X86CpuSet set = X86CPU_AVX512; set >= X86CPU_BASELINE; set--)
+	{
+		CpuFeatures features;
+		CpuFeatures below = cpu_feature_zero;
+		x86features_from_cpu(&features, set);
+		printf("%-8s =", x86_cpu_set[set]);
+		if (set > X86CPU_BASELINE)
+		{
+			x86features_from_cpu(&below, set - 1);
+			printf(" [%s] +", x86_cpu_set[set - 1]);
+		}
+		for (int i = 0; i <= X86_FEATURE_LAST; i++)
+		{
+			if (cpu_features_contains(&features, i) && !cpu_features_contains(&below, i)) printf(" %s", x86_feature_name[i]);
+		}
+		puts("");
+	}
+}
+
+static int feature_name_cmp(const void *a, const void *b)
+{
+	return strcmp(*(const char **)a, *(const char **)b);
+}
+
+void print_x86cpu_option(X86CpuSet set)
+{
+#if !defined(__x86_64__) && !defined(_M_X64)
+	if (set == X86CPU_NATIVE) error_exit("'native' is only available on an x86-64 host.");
+#endif
+	CpuFeatures features;
+	x86features_from_cpu(&features, set);
+	const char *names[X86_FEATURE_LAST + 1];
+	int count = 0;
+	for (int i = 0; i <= X86_FEATURE_LAST; i++)
+	{
+		if (cpu_features_contains(&features, i)) names[count++] = x86_feature_name[i];
+	}
+	qsort(names, count, sizeof(const char *), feature_name_cmp);
+	for (int i = 0; i < count; i++) puts(names[i]);
+}
+
 static inline bool cpu_has_all_features(CpuFeatures *feature_to_test, CpuFeatures *features_to_match)
 {
-	return (feature_to_test->bits[0] & features_to_match->bits[0]) == features_to_match->bits[0]
-		&& (feature_to_test->bits[1] & features_to_match->bits[1]) == features_to_match->bits[1];
+	for (int i = 0; i < CPU_FEATURE_WORDS; i++)
+	{
+		if ((feature_to_test->bits[i] & features_to_match->bits[i]) != features_to_match->bits[i]) return false;
+	}
+	return true;
 }
 
 static X86CpuSet x64_cpu_default(void)
@@ -1084,12 +1116,20 @@ static X86CpuSet x64_cpu_default(void)
 	return X86CPU_BASELINE;
 }
 
+// Cross builds link with the NDK; native builds on Android (Termux) only with --android-ndk.
+bool android_uses_ndk(void)
+{
+	if (compiler.platform.os != OS_TYPE_ANDROID) return false;
+	return compiler.build.android.ndk_path || compiler.build.arch_os_target != default_target;
+}
+
 static inline void target_setup_x64_abi(BuildTarget *target)
 {
 	compiler.platform.abi = ABI_X64;
 	X86CpuSet cpu_set;
 	compiler.platform.x64.is_win64 = compiler.platform.os == OS_TYPE_WIN32;
 	bool is_native = target->arch_os_target == default_target;
+	bool android_abi_default = false;
 	if (!is_native && target->feature.x86_cpu_set == X86CPU_NATIVE) target->feature.x86_cpu_set = X86CPU_DEFAULT;
 	if (target->feature.x86_cpu_set != X86CPU_DEFAULT)
 	{
@@ -1097,7 +1137,9 @@ static inline void target_setup_x64_abi(BuildTarget *target)
 	}
 	else
 	{
-		cpu_set = is_native ? x64_cpu_default() : X86CPU_AVX1;
+		// Android x86_64 baseline, as clang sets it: x86-64-v2 without SAHF.
+		android_abi_default = !is_native && compiler.platform.os == OS_TYPE_ANDROID;
+		cpu_set = is_native ? x64_cpu_default() : (android_abi_default ? X86CPU_SSE4 : X86CPU_AVX1);
 		if (cpu_set > X86CPU_AVX1) cpu_set = X86CPU_AVX1;
 		INFO_LOG("Set default CPU as %s\n", x86_cpu_set[cpu_set]);
 	}
@@ -1105,6 +1147,7 @@ static inline void target_setup_x64_abi(BuildTarget *target)
 	compiler.platform.cpu = x86_cpu_from_set(cpu_set);
 	CpuFeatures cpu_features;
 	x86features_from_cpu(&cpu_features, cpu_set);
+	if (android_abi_default) cpu_features_remove_feature(&cpu_features, X86_FEAT_SAHF);
 	x64features_limit_from_capability(&cpu_features, target->feature.x86_vector_capability);
 	if (target->feature.soft_float == SOFT_FLOAT_YES) compiler.platform.x64.soft_float = true;
 	if (target->feature.pass_win64_simd_as_arrays == WIN64_SIMD_ARRAY) compiler.platform.x64.win64_simd_as_array = true;
@@ -1139,6 +1182,7 @@ static inline void target_setup_x64_abi(BuildTarget *target)
 		compiler.platform.x64.native_vector_size_avx = 16;
 		compiler.platform.x64.align_simd_default = 128;
 	}
+	compiler.platform.width_vector = cpu_features_contains(&cpu_features, X86_FEAT_SOFT_FLOAT) ? 0 : compiler.platform.x64.align_simd_default;
 }
 
 const char *arch_to_linker_arch(ArchType arch)
@@ -1207,7 +1251,9 @@ static char *arch_to_target_triple(ArchOsTarget target, LinuxLibc linux_libc)
 		case ANDROID_AARCH64: return "aarch64-linux-android";
 		case ANDROID_X86_64: return "x86_64-linux-android";
 		case LINUX_AARCH64: return linux_libc == LINUX_LIBC_MUSL ? "aarch64-unknown-linux-musl" : "aarch64-unknown-linux-gnu";
-		case IOS_AARCH64: return "aarch64-apple-ios";
+		case IOS_AARCH64: return "arm64-apple-ios";
+		case IOS_AARCH64_SIM: return "arm64-apple-ios-simulator";
+		case IOS_X64_SIM: return "x86_64-apple-ios-simulator";
 		case MACOS_AARCH64: return "aarch64-apple-macosx";
 		case ELF_AARCH64: return "aarch64-unknown-elf";
 		case WINDOWS_AARCH64: return "aarch64-pc-windows-msvc";
@@ -1224,7 +1270,7 @@ static char *arch_to_target_triple(ArchOsTarget target, LinuxLibc linux_libc)
 		case ARCH_OS_TARGET_DEFAULT: UNREACHABLE;
 	}
 	UNREACHABLE;
-};
+}
 
 static bool arch_is_supported(ArchType arch)
 {
@@ -1375,18 +1421,18 @@ static EnvironmentType environment_type_from_llvm_string(StringSlice env)
 #undef STRCASE
 	}
 
-static OsType os_from_llvm_string(StringSlice os_string)
+static OsType os_from_llvm_string(StringSlice string)
 {
 	// Remove trailing parts.
-	for (size_t i = 0; i < os_string.len; i++)
+	for (size_t i = 0; i < string.len; i++)
 	{
-		if (os_string.ptr[i] < 'A')
+		if (string.ptr[i] < 'A')
 		{
-			os_string.len = i;
+			string.len = i;
 			break;
 		}
 	}
-#define STRCASE(_str, _os) if (slice_strcmp(os_string, _str)) return _os;
+#define STRCASE(_str, _os) if (slice_strcmp(string, _str)) return _os;
 	STRCASE("ananas", OS_TYPE_ANANAS)
 	STRCASE("cloudabi", OS_TYPE_CLOUD_ABI)
 	STRCASE("darwin", OS_TYPE_MACOSX)
@@ -1454,7 +1500,7 @@ static VendorType vendor_from_llvm_string(StringSlice slice)
 
 
 
-static unsigned arch_pointer_bit_width(OsType os, ArchType arch)
+static int arch_pointer_bit_width(OsType os, ArchType arch)
 {
 	switch (arch)
 	{
@@ -1489,7 +1535,7 @@ static unsigned arch_pointer_bit_width(OsType os, ArchType arch)
 	UNREACHABLE
 }
 
-static unsigned arch_int_register_bit_width(OsType os, ArchType arch)
+static int arch_int_register_bit_width(OsType os, ArchType arch)
 {
 	switch (arch)
 	{
@@ -1524,7 +1570,7 @@ static unsigned arch_int_register_bit_width(OsType os, ArchType arch)
 	UNREACHABLE
 }
 
-static unsigned os_target_supports_float16(OsType os, ArchType arch)
+static int os_target_supports_float16(OsType os UNUSED, ArchType arch)
 {
 	switch (arch)
 	{
@@ -1538,30 +1584,7 @@ static unsigned os_target_supports_float16(OsType os, ArchType arch)
 	}
 }
 
-static unsigned os_target_supports_float128(OsType os, ArchType arch)
-{
-	switch (arch)
-	{
-		case ARCH_TYPE_RISCV64:
-		case ARCH_TYPE_RISCV32:
-			return true;
-		case ARCH_TYPE_AARCH64:
-			return false;
-		case ARCH_TYPE_PPC64:
-			if (os == OS_TYPE_MACOSX) return true;
-			return false;
-		case ARCH_TYPE_PPC:
-			if (os == OS_TYPE_MACOSX) return false; // Only for later OS X 10.4+
-			return false;
-		case ARCH_TYPE_X86:
-			if (os == OS_TYPE_MACOSX) return true;
-			return false;
-		default:
-			return false;
-	}
-}
-
-static unsigned os_target_supports_vec(OsType os, ArchType arch, int bits, bool is_int)
+static int os_target_supports_vec(OsType os, ArchType arch, int bits, bool is_int)
 {
 	if (bits != 64 && bits != 128) return false;
 	switch (arch)
@@ -1608,7 +1631,7 @@ static ObjectFormatType object_format_from_os(OsType os, ArchType arch_type)
 	}
 	UNREACHABLE
 }
-static unsigned os_target_supports_int128(OsType os, ArchType arch)
+static int os_target_supports_int128(OsType os UNUSED, ArchType arch)
 {
 	switch (arch)
 	{
@@ -1624,7 +1647,7 @@ static unsigned os_target_supports_int128(OsType os, ArchType arch)
 	}
 }
 
-static unsigned os_target_c_type_bits(OsType os, ArchType arch, CType type)
+static int os_target_c_type_bits(OsType os, ArchType arch, CType type)
 {
 	switch (os)
 	{
@@ -1690,7 +1713,7 @@ static unsigned os_target_c_type_bits(OsType os, ArchType arch, CType type)
 }
 
 
-static AlignData os_target_alignment_of_int(OsType os, ArchType arch, uint32_t bits)
+static AlignData os_target_alignment_of_int(OsType os, ArchType arch, int bits)
 {
 	switch (arch)
 	{
@@ -1702,22 +1725,22 @@ static AlignData os_target_alignment_of_int(OsType os, ArchType arch, uint32_t b
 		case ARCH_TYPE_THUMB:
 		case ARCH_TYPE_ARMB:
 		case ARCH_TYPE_THUMBEB:
-			if ((os_is_apple(os) || os == OS_TYPE_NETBSD) && bits > 32) return (AlignData) { 32, MIN(64u, bits) };
-			return (AlignData) { MIN(64u, bits), MIN(64u, bits) };
+			if ((os_is_apple(os) || os == OS_TYPE_NETBSD) && bits > 32) return (AlignData) { 32, MIN(64, bits) };
+			return (AlignData) { MIN(64, bits), MIN(64, bits) };
 		case ARCH_TYPE_PPC64:
 		case ARCH_TYPE_PPC:
 		case ARCH_TYPE_PPC64LE:
 		case ARCH_TYPE_RISCV32:
 		case ARCH_TYPE_AVR:
 		case ARCH_TYPE_XTENSA:
-			return (AlignData) { MIN(64u, bits), MIN(64u, bits) };
-		case ARCH_TYPE_X86_64:
+			return (AlignData) { MIN(64, bits), MIN(64, bits) };
+		case ARCH_TYPE_X86_64:   // NOLINT
 		case ARCH_TYPE_RISCV64:
 			return (AlignData) { bits, bits };
 		case ARCH_TYPE_WASM64:
 		case ARCH_TYPE_WASM32:
 #if LLVM_AVAILABLE && LLVM_VERSION_MAJOR < 20
-			return (AlignData) { MIN(64u, bits), MIN(64u, bits) };
+			return (AlignData) { MIN(64, bits), MIN(64, bits) };
 #else
 			return (AlignData) { bits, bits };
 #endif
@@ -1736,7 +1759,7 @@ static AlignData os_target_alignment_of_int(OsType os, ArchType arch, uint32_t b
 	return (AlignData) { 0, 0 };
 }
 
-static unsigned arch_big_endian(ArchType arch)
+static int arch_big_endian(ArchType arch)
 {
 	switch (arch)
 	{
@@ -1767,7 +1790,7 @@ static unsigned arch_big_endian(ArchType arch)
 }
 
 
-static AlignData os_target_alignment_of_float(OsType os, ArchType arch, uint32_t bits)
+static AlignData os_target_alignment_of_float(OsType os, ArchType arch, int bits)
 {
 	switch (arch)
 	{
@@ -1781,7 +1804,7 @@ static AlignData os_target_alignment_of_float(OsType os, ArchType arch, uint32_t
 			{
 				return (AlignData) { bits, bits };
 			}
-			return (AlignData) { MIN(32u, bits), bits };
+			return (AlignData) { MIN(32, bits), bits };
 		case ARCH_TYPE_AARCH64:
 		case ARCH_TYPE_AARCH64_BE:
 		case ARCH_TYPE_PPC64:
@@ -1818,7 +1841,7 @@ static const char *os_dynamic_library_suffix(OsType os)
 	return ".so";
 }
 
-static RelocModel arch_os_reloc_default(ArchType arch, OsType os, EnvironmentType env, bool library)
+static RelocModel arch_os_reloc_default(ArchType arch, OsType os, EnvironmentType env UNUSED, bool library)
 {
 	if (library)
 	{
@@ -1865,15 +1888,15 @@ static RelocModel arch_os_reloc_default(ArchType arch, OsType os, EnvironmentTyp
 			{
 				case ARCH_TYPE_MIPS64:
 				case ARCH_TYPE_MIPS64EL:
-					return RELOC_SMALL_PIC;
+					return RELOC_SMALL_PIE;
 				default:
 					return RELOC_NONE;
 			}
 		case OS_DARWIN_TYPES:
-			return RELOC_BIG_PIC;
+			return RELOC_BIG_PIE;
 		case OS_TYPE_WIN32:
 			if (arch == ARCH_TYPE_X86) return RELOC_NONE;
-			return RELOC_BIG_PIC;
+			return RELOC_BIG_PIE;
 		case OS_TYPE_WASI:
 		case OS_TYPE_EMSCRIPTEN:
 			return RELOC_NONE;
@@ -1921,7 +1944,7 @@ INLINE const char *llvm_macos_target_triple(const char *triple)
 		scratch_buffer_append(compiler.build.macos.min_version);
 		return scratch_buffer_to_string();
 	}
-	MacSDK *mac_sdk = compiler.build.macos.sdk;
+	DarwinSDK *mac_sdk = compiler.build.macos.sdk;
 
 	if (!mac_sdk)
 	{
@@ -1932,7 +1955,43 @@ INLINE const char *llvm_macos_target_triple(const char *triple)
 	}
 	scratch_buffer_clear();
 	scratch_buffer_append(triple);
-	scratch_buffer_printf("%d.%d.0", mac_sdk->macos_min_deploy_target.major, mac_sdk->macos_min_deploy_target.minor);
+	scratch_buffer_printf("%d.%d.0", mac_sdk->min_deploy_target.major, mac_sdk->min_deploy_target.minor);
+	return scratch_buffer_to_string();
+}
+
+INLINE const char *llvm_ios_target_triple(const char *triple)
+{
+	size_t base = strlen(triple);
+	if (base > 10 && strcmp(triple + base - 10, "-simulator") == 0)
+	{
+		base -= 10;
+	}
+
+	if (compiler.build.ios.min_version)
+	{
+		scratch_buffer_clear();
+		scratch_buffer_append_len(triple, base);
+		scratch_buffer_append(compiler.build.ios.min_version);
+		if (compiler.build.ios.simulator) scratch_buffer_append("-simulator");
+		return scratch_buffer_to_string();
+	}
+	DarwinSDK *ios_sdk = compiler.build.ios.sdk;
+
+	if (!ios_sdk)
+	{
+		scratch_buffer_clear();
+		scratch_buffer_append_len(triple, base);
+		scratch_buffer_append("15.0");
+		if (compiler.build.ios.simulator) scratch_buffer_append("-simulator");
+		return scratch_buffer_to_string();
+	}
+
+	// Override the deployment target to 14.0 to satisfy the linker's requirements
+	if (ios_sdk->min_deploy_target.major < 14) ios_sdk->min_deploy_target.major = 14;
+	scratch_buffer_clear();
+	scratch_buffer_append_len(triple, base);
+	scratch_buffer_printf("%d.%d.0", ios_sdk->min_deploy_target.major, ios_sdk->min_deploy_target.minor);
+	if (compiler.build.ios.simulator) scratch_buffer_append("-simulator");
 	return scratch_buffer_to_string();
 }
 
@@ -2008,10 +2067,13 @@ void *llvm_target_machine_create(void)
 										   compiler.platform.cpu ? compiler.platform.cpu : "", compiler.platform.features ? compiler.platform.features : "",
 										   (LLVMCodeGenOptLevel)compiler.platform.llvm_opt_level,
 										   reloc_mode, model);
+	if (!result) error_exit("Failed to create target machine.");
+
 	LLVMSetTargetMachineUseInitArray(result, true);
+	if (compiler.build.function_sections == SECTIONS_SETTING_ON) LLVMSetTargetMachineEmitFunctionSections(result, true);
+	if (compiler.build.data_sections == SECTIONS_SETTING_ON) LLVMSetTargetMachineEmitDataSections(result, true);
 	if (compiler.platform.emulated_tls) LLVMSetTargetMachineEmulatedTLS(result, true);
 
-	if (!result) error_exit("Failed to create target machine.");
 	LLVMSetTargetMachineAsmVerbosity(result, 1);
 	return result;
 }
@@ -2036,6 +2098,7 @@ static void target_setup_wasm_abi(BuildTarget *target)
 	if (compiler.platform.os == OS_TYPE_EMSCRIPTEN) cpu_features_add_feature_single(&features, WASM_FEAT_ATOMICS);
 	update_cpu_features(target->cpu_flags, &features, wasm_feature_name, WASM_FEATURE_LAST);
 	cpu_features_set_to_features(features, cpu_feature_zero, NULL, wasm_feature_name, WASM_FEATURE_LAST);
+	compiler.platform.width_vector = cpu_features_contains(&features, WASM_FEAT_SIMD128) ? 128 : 0;
 }
 
 static void target_setup_riscv_abi(BuildTarget *target)
@@ -2055,7 +2118,9 @@ static void target_setup_riscv_abi(BuildTarget *target)
 		if (cpu == RISCV_CPU_DEFAULT) cpu = RISCV_CPU_RVI;
 	}
 	INFO_LOG("RISC-V Setup: cpu=%d, current_abi=%d", (int)cpu, (int)target->feature.riscv_abi);
-	if (target->feature.riscv_abi == RISCV_ABI_DEFAULT)
+	// Resolved here, so the C backend can tell an explicit --riscv-abi.
+	RiscvAbi abi = target->feature.riscv_abi;
+	if (abi == RISCV_ABI_DEFAULT)
 	{
 		switch (cpu)
 		{
@@ -2063,25 +2128,25 @@ static void target_setup_riscv_abi(BuildTarget *target)
 				UNREACHABLE_VOID
 			case RISCV_CPU_RVI:
 			case RISCV_CPU_RVIMAC:
-				target->feature.riscv_abi = RISCV_ABI_INT_ONLY;
+				abi = RISCV_ABI_INT_ONLY;
 				break;
 			case RISCV_CPU_RVIMAFC:
-				target->feature.riscv_abi = RISCV_ABI_FLOAT;
+				abi = RISCV_ABI_FLOAT;
 				break;
 			case RISCV_CPU_RVGC:
 			case RISCV_CPU_RVGCV:
-				target->feature.riscv_abi = RISCV_ABI_DOUBLE;
+				abi = RISCV_ABI_DOUBLE;
 				break;
 		}
 	}
-	switch (target->feature.riscv_abi)
+	switch (abi)
 	{
 		case RISCV_ABI_DEFAULT:
 			UNREACHABLE_VOID
 		case RISCV_ABI_INT_ONLY:
 		case RISCV_ABI_FLOAT:
 		case RISCV_ABI_DOUBLE:
-			compiler.platform.riscv.flen = 4 * target->feature.riscv_abi;
+			compiler.platform.riscv.flen = 4 * abi;
 			break;
 	}
 	cpu_features_add_feature_single(&features, RISCV_FEAT_I);
@@ -2113,12 +2178,12 @@ static void target_setup_riscv_abi(BuildTarget *target)
 			break;
 	}
 
-	if (target->feature.riscv_abi >= RISCV_ABI_FLOAT)
+	if (abi >= RISCV_ABI_FLOAT)
 	{
 		cpu_features_add_feature_single(&features, RISCV_FEAT_F);
 		cpu_features_add_feature_single(&features, RISCV_FEAT_ZICSR);
 	}
-	if (target->feature.riscv_abi >= RISCV_ABI_DOUBLE)
+	if (abi >= RISCV_ABI_DOUBLE)
 	{
 		cpu_features_add_feature_single(&features, RISCV_FEAT_D);
 	}
@@ -2128,6 +2193,7 @@ static void target_setup_riscv_abi(BuildTarget *target)
 #endif
 	update_cpu_features(target->cpu_flags, &features, riscv_feature_name, RISCV_FEATURE_LAST);
 	cpu_features_set_to_features(features, cpu_feature_zero, NULL, riscv_feature_name, RISCV_FEATURE_LAST);
+	compiler.platform.width_vector = cpu_features_contains(&features, RISCV_FEAT_V) ? 128 : 0;
 }
 
 static void update_cpu_features(const char *features, CpuFeatures *cpu_features, const char **feature_names, int feature_count)
@@ -2178,6 +2244,11 @@ FOUND:;
 	}
 }
 
+static void _darwin_sdk_set_min_ver(DarwinSDK *sdk, int target)
+{
+	if (sdk->min_deploy_target.major < target) sdk->min_deploy_target = (Version) { target, 0 };
+	if (sdk->deploy_target.major < target) sdk->deploy_target = (Version) { target, 0 };
+}
 
 void target_setup(BuildTarget *build_target)
 {
@@ -2254,13 +2325,16 @@ void target_setup(BuildTarget *build_target)
 	// ARM Cygwin
 	// NVPTX
 	compiler.platform.tls_supported = os_target_use_thread_local(compiler.platform.os);
-	// Compiling natively to Android in Termux requires emulated TLS
-	compiler.platform.emulated_tls = compiler.platform.os == OS_TYPE_ANDROID && !compiler.build.android.ndk_path;
+	// Without the NDK (Termux) the crt objects that align TLS for Bionic are missing.
+	// Bionic implements ELF TLS from API 29; below that use emutls, as clang does.
+	compiler.platform.emulated_tls = compiler.platform.os == OS_TYPE_ANDROID
+		&& (!android_uses_ndk() || compiler.build.android.api_version < ANDROID_API_ELF_TLS);
 	compiler.platform.big_endian = arch_big_endian(compiler.platform.arch);
 	compiler.platform.width_pointer = arch_pointer_bit_width(compiler.platform.os, compiler.platform.arch);
 	compiler.platform.width_register = arch_int_register_bit_width(compiler.platform.os, compiler.platform.arch);
 	compiler.platform.alloca_address_space = 0;
 	compiler.platform.object_format = object_format_from_os(compiler.platform.os, compiler.platform.arch);
+	compiler.platform.noredzone = build_target->arch_os_target == ELF_X64;
 	switch (compiler.platform.object_format)
 	{
 		case OBJ_FORMAT_COFF:
@@ -2277,11 +2351,10 @@ void target_setup(BuildTarget *build_target)
 	compiler.platform.vec128i = os_target_supports_vec(compiler.platform.os, compiler.platform.arch, 128, true);
 	compiler.platform.vec64f = os_target_supports_vec(compiler.platform.os, compiler.platform.arch, 64, false);
 	compiler.platform.vec64i = os_target_supports_vec(compiler.platform.os, compiler.platform.arch, 64, true);
-	compiler.platform.float128 = os_target_supports_float128(compiler.platform.os, compiler.platform.arch);
 	compiler.platform.float16 = os_target_supports_float16(compiler.platform.os, compiler.platform.arch);
 	for (BitSizes i = BITS8; i < BITSIZES_LEN; i++)
 	{
-		unsigned bits = (unsigned) (8 << (i - 1));
+		int bits = (int) (8 << (i - 1));
 		compiler.platform.integers[i] = os_target_alignment_of_int(compiler.platform.os, compiler.platform.arch, bits);
 		compiler.platform.floats[i] = os_target_alignment_of_float(compiler.platform.os, compiler.platform.arch, bits);
 	}
@@ -2338,6 +2411,7 @@ void target_setup(BuildTarget *build_target)
 			compiler.platform.ppc64.is_elfv2 = compiler.platform.arch == ARCH_TYPE_PPC64LE;
 			/* todo enable if elfv1-qpx */
 			compiler.platform.ppc64.has_qpx = false;
+			compiler.platform.width_vector = compiler.platform.arch == ARCH_TYPE_PPC64LE ? 128 : 0;
 			break;
 		case ARCH_TYPE_RISCV64:
 		case ARCH_TYPE_RISCV32:
@@ -2367,10 +2441,14 @@ void target_setup(BuildTarget *build_target)
 	compiler.platform.align_max_tls = os_arch_max_alignment_of_tls(compiler.platform.os,
 																 compiler.platform.arch,
 																 compiler.platform.environment_type);
+	// Test and benchmark runners are executables too (Android rejects non-PIE ones).
+	bool is_executable = compiler.build.type == TARGET_TYPE_EXECUTABLE
+	                     || compiler.build.type == TARGET_TYPE_TEST
+	                     || compiler.build.type == TARGET_TYPE_BENCHMARK;
 	compiler.platform.reloc_model = arch_os_reloc_default(compiler.platform.arch,
 														  compiler.platform.os,
 														  compiler.platform.environment_type,
-														  compiler.build.type != TARGET_TYPE_EXECUTABLE);
+														  !is_executable);
 	compiler.platform.pic_required = arch_os_pic_default_forced(compiler.platform.arch, compiler.platform.os);
 	compiler.platform.dylib_suffix = os_dynamic_library_suffix(compiler.platform.os);
 	// Override PIC, but only if the platform does not require PIC
@@ -2382,36 +2460,80 @@ void target_setup(BuildTarget *build_target)
 
 	if (compiler.platform.os == OS_TYPE_IOS)
 	{
-		WARNING("iOS not properly supported yet.");
+		bool is_sim = compiler.build.ios.simulator = compiler.build.arch_os_target == IOS_AARCH64_SIM || compiler.build.arch_os_target == IOS_X64_SIM;
+		if (!compiler.build.ios.sysroot) compiler.build.ios.sysroot = darwin_sysroot();
+		const char *sysroot = compiler.build.ios.sysroot ? compiler.build.ios.sysroot : darwin_sysroot();
+
+		if (!sysroot)
+		{
+			const char *path = ios_cross_compile_library(is_sim);
+			if (path)
+			{
+				if (!compiler.build.quiet && !compiler.build.silent)
+				{
+					OUTF("Using iOS SDK at: %s\n", path);
+				}
+				sysroot = scratch_buffer_copy();
+				compiler.build.ios.sysroot = sysroot;
+			}
+		}
+
+		compiler.build.ios.sdk = NULL;
+		if (sysroot)
+		{
+			INFO_LOG("iOS SDK: %s", sysroot);
+			DarwinSDK *sdk = ios_sysroot_sdk_information(sysroot, is_sim);
+			compiler.build.ios.sdk = sdk;
+			int min_ver = compiler.platform.arch == ARCH_TYPE_AARCH64 ? 12 : 14;
+			_darwin_sdk_set_min_ver(compiler.build.ios.sdk, min_ver);
+		}
+		compiler.platform.target_triple = strdup(llvm_ios_target_triple(compiler.platform.target_triple));
+		
 	}
 	if (compiler.platform.os == OS_TYPE_MACOSX)
 	{
-		if (!compiler.build.macos.sysroot) compiler.build.macos.sysroot = macos_sysroot();
-		const char *sysroot = compiler.build.macos.sysroot ? compiler.build.macos.sysroot : macos_sysroot();
+		if (!compiler.build.macos.sysroot) compiler.build.macos.sysroot = darwin_sysroot();
+		const char *sysroot = compiler.build.macos.sysroot ? compiler.build.macos.sysroot : darwin_sysroot();
+
+		if (!sysroot)
+		{
+			const char *path = macos_cross_compile_library();
+			if (path)
+			{
+				if (!compiler.build.quiet && !compiler.build.silent)
+				{
+					OUTF("Using macOS SDK at: %s\n", path);
+				}
+
+				sysroot = scratch_buffer_copy();
+				compiler.build.macos.sysroot = sysroot;
+			}
+		}
 
 		compiler.build.macos.sdk = NULL;
 		if (sysroot)
 		{
 			INFO_LOG("Macos SDK: %s", sysroot);
-			compiler.build.macos.sdk = macos_sysroot_sdk_information(sysroot);
+			DarwinSDK *sdk = macos_sysroot_sdk_information(sysroot);
+			compiler.build.macos.sdk = sdk;
 			if (compiler.platform.arch == ARCH_TYPE_AARCH64)
 			{
-				if (compiler.build.macos.sdk->macos_min_deploy_target.major < 11)
-				{
-					compiler.build.macos.sdk->macos_min_deploy_target = (Version) { 11, 0 };
-				}
-				if (compiler.build.macos.sdk->macos_deploy_target.major < 11)
-				{
-					compiler.build.macos.sdk->macos_deploy_target = (Version) { 11, 0 };
-				}
+				_darwin_sdk_set_min_ver(sdk, 11);
 			}
 		}
 		compiler.platform.target_triple = strdup(llvm_macos_target_triple(compiler.platform.target_triple));
 
 	}
 	ASSERT(compiler.platform.reloc_model != RELOC_DEFAULT);
+	compiler.platform.use_dso_local = compiler.platform.object_format == OBJ_FORMAT_COFF || compiler.platform.object_format == OBJ_FORMAT_ELF;
 
-		// TODO remove
+
+	if (compiler.platform.reloc_model == RELOC_BIG_PIC || compiler.platform.reloc_model == RELOC_SMALL_PIC)
+	{
+		compiler.platform.use_dso_local = false;
+	}
+
+	// TODO remove
 	type_setup(&compiler.platform);
 
 
@@ -2419,7 +2541,7 @@ void target_setup(BuildTarget *build_target)
 
 static bool host_is_le(void)
 {
-	unsigned int i = 1;
+	int i = 1;
 	char *c = (char *)&i;
 	return (*c == 1);
 }

@@ -32,7 +32,9 @@ ArchOsTarget default_target = OPENBSD_X64;
 ArchOsTarget default_target = ELF_X64;
 	#endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
-	#if defined(__MACH__)
+	#if defined(_WIN32)
+ArchOsTarget default_target = WINDOWS_AARCH64;
+	#elif defined(__MACH__)
 ArchOsTarget default_target = MACOS_AARCH64;
 	#elif defined(__NetBSD__)
 ArchOsTarget default_target = NETBSD_AARCH64;
@@ -115,6 +117,7 @@ bool command_accepts_files(CompilerCommand command)
 		case COMMAND_COMPILE_RUN:
 		case COMMAND_DYNAMIC_LIB:
 		case COMMAND_STATIC_LIB:
+		case COMMAND_SOURCE_LIB:
 		case COMMAND_COMPILE_BENCHMARK:
 		case COMMAND_COMPILE_TEST:
 		case COMMAND_UNIT_TEST:
@@ -124,14 +127,13 @@ bool command_accepts_files(CompilerCommand command)
 		case COMMAND_INIT_LIB:
 		case COMMAND_BUILD:
 		case COMMAND_RUN:
-		case COMMAND_CLEAN_RUN:
-		case COMMAND_CLEAN:
-		case COMMAND_DIST:
-		case COMMAND_BENCH:
 		case COMMAND_PRINT_SYNTAX:
 		case COMMAND_BENCHMARK:
 		case COMMAND_TEST:
 		case COMMAND_VENDOR_FETCH:
+		case COMMAND_FETCH:
+		case COMMAND_FETCH_INFO:
+		case COMMAND_FETCH_LIST:
 		case COMMAND_PROJECT:
 		case COMMAND_FETCH_SDK:
 			return false;
@@ -143,7 +145,6 @@ bool command_passes_args(CompilerCommand command)
 {
 	switch (command)
 	{
-		case COMMAND_CLEAN_RUN:
 		case COMMAND_COMPILE_RUN:
 		case COMMAND_RUN:
 		case COMMAND_BENCHMARK:
@@ -154,6 +155,7 @@ bool command_passes_args(CompilerCommand command)
 		case COMMAND_COMPILE_ONLY:
 		case COMMAND_DYNAMIC_LIB:
 		case COMMAND_STATIC_LIB:
+		case COMMAND_SOURCE_LIB:
 		case COMMAND_COMPILE_BENCHMARK:
 		case COMMAND_COMPILE_TEST:
 		case COMMAND_UNIT_TEST:
@@ -161,11 +163,11 @@ bool command_passes_args(CompilerCommand command)
 		case COMMAND_INIT:
 		case COMMAND_INIT_LIB:
 		case COMMAND_BUILD:
-		case COMMAND_CLEAN:
-		case COMMAND_DIST:
-		case COMMAND_BENCH:
 		case COMMAND_PRINT_SYNTAX:
 		case COMMAND_VENDOR_FETCH:
+		case COMMAND_FETCH:
+		case COMMAND_FETCH_INFO:
+		case COMMAND_FETCH_LIST:
 		case COMMAND_PROJECT:
 		case COMMAND_FETCH_SDK:
 			return false;
@@ -186,10 +188,12 @@ void update_build_target_with_opt_level(BuildTarget *target, OptimizationSetting
 	MergeFunctions merge_functions = MERGE_FUNCTIONS_OFF;
 	ShowBacktrace show_backtrace = SHOW_BACKTRACE_ON;
 	SingleModule single_module = SINGLE_MODULE_OFF;
+	SplitModules split_modules = SPLIT_MODULES_OFF;
 	FpOpt fp_opt = FP_STRICT;
 	switch (level)
 	{
 		case OPT_SETTING_O0:
+			split_modules = SPLIT_MODULES_ON;
 			break;
 		case OPT_SETTING_O1:
 			optlevel = OPTIMIZATION_MORE;
@@ -271,9 +275,11 @@ void update_build_target_with_opt_level(BuildTarget *target, OptimizationSetting
 	COPY_IF_DEFAULT(target->feature.fp_math, fp_opt);
 	COPY_IF_DEFAULT(target->unroll_loops, unroll_loops);
 	COPY_IF_DEFAULT(target->merge_functions, merge_functions);
+	COPY_IF_DEFAULT(target->infinite_loop_detect, INFINITE_LOOP_DETECT_OFF);
 	COPY_IF_DEFAULT(target->slp_vectorization, slp_vectorization);
 	COPY_IF_DEFAULT(target->loop_vectorization, vectorization);
 	COPY_IF_DEFAULT(target->single_module, single_module);
+	COPY_IF_DEFAULT(target->split_modules, split_modules);
 }
 
 static inline void update_warning(WarningLevel *level, WarningLevel new_level)
@@ -296,6 +302,8 @@ static LinkLibc libc_from_arch_os(ArchOsTarget target)
 		case FREEBSD_X86:
 		case FREEBSD_X64:
 		case IOS_AARCH64:
+		case IOS_AARCH64_SIM:
+		case IOS_X64_SIM:
 		case LINUX_AARCH64:
 		case LINUX_RISCV32:
 		case LINUX_RISCV64:
@@ -359,10 +367,28 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 {
 	switch (options->command)
 	{
-		case COMMAND_COMPILE_BENCHMARK:
 		case COMMAND_BENCHMARK:
-			target->run_after_compile = !options->suppress_run;
+			switch (target->type)
+			{
+				case TARGET_TYPE_STATIC_LIB:
+				case TARGET_TYPE_DYNAMIC_LIB:
+				case TARGET_TYPE_OBJECT_FILES:
+				case TARGET_TYPE_EXECUTABLE:
+				case TARGET_TYPE_BENCHMARK:
+					break;
+				case TARGET_TYPE_TEST:
+					error_exit("The '%s' target is a test target and not compatible with the benchmark command.", target->name);
+				case TARGET_TYPE_PREPARE:
+					error_exit("The '%s' target is a prepare target and not compatible with the benchmark command.", target->name);
+				case TARGET_TYPE_SOURCE_LIB:
+					error_exit("The '%s' target is a source library target and not compatible with the benchmark command.", target->name);
+			}
+BENCHMARK:
+		case COMMAND_COMPILE_BENCHMARK:
 			target->type = TARGET_TYPE_BENCHMARK;
+			options->command = COMMAND_BENCHMARK;
+			options->build_benchmark = true;
+			target->run_after_compile = !options->suppress_run;
 			if (options->benchmark_csv_report) vec_add(target->args, "--csv-report");
 			switch (options->ansi)
 			{
@@ -378,10 +404,29 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 					break;
 			}
 			break;
-		case COMMAND_COMPILE_TEST:
 		case COMMAND_TEST:
+			switch (target->type)
+			{
+				case TARGET_TYPE_STATIC_LIB:
+				case TARGET_TYPE_DYNAMIC_LIB:
+				case TARGET_TYPE_OBJECT_FILES:
+				case TARGET_TYPE_EXECUTABLE:
+				case TARGET_TYPE_TEST:
+					target->type = TARGET_TYPE_TEST;
+					break;
+				case TARGET_TYPE_BENCHMARK:
+					error_exit("The '%s' target is a benchmark target and not compatible with the test command.", target->name);
+				case TARGET_TYPE_PREPARE:
+					error_exit("The '%s' target is a prepare target and not compatible with the test command.", target->name);
+				case TARGET_TYPE_SOURCE_LIB:
+					error_exit("The '%s' target is a source library target and not compatible with the test command.", target->name);
+			}
+		case COMMAND_COMPILE_TEST:
+TEST:
+			options->command = COMMAND_TEST;
 			target->run_after_compile = !options->suppress_run;
 			target->type = TARGET_TYPE_TEST;
+			options->build_test = true;
 			switch (options->ansi)
 			{
 				case ANSI_ON:
@@ -410,8 +455,26 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 			if (options->test_show_output) vec_add(target->args, "--test-show-output");
 			break;
 		case COMMAND_RUN:
+			switch (target->type)
+			{
+				case TARGET_TYPE_EXECUTABLE:
+					break;
+				case TARGET_TYPE_STATIC_LIB:
+				case TARGET_TYPE_DYNAMIC_LIB:
+				case TARGET_TYPE_SOURCE_LIB:
+					error_exit("'%s' is a library target and cannot be run.", target->name);
+				case TARGET_TYPE_OBJECT_FILES:
+					error_exit("'%s' is an object file target and cannot be run.", target->name);
+				case TARGET_TYPE_BENCHMARK:
+					goto BENCHMARK;
+				case TARGET_TYPE_TEST:
+					goto TEST;
+				case TARGET_TYPE_PREPARE:
+					options->command = COMMAND_BUILD;
+					goto BUILD;
+			}
+			FALLTHROUGH;
 		case COMMAND_COMPILE_RUN:
-		case COMMAND_CLEAN_RUN:
 			target->run_after_compile = true;
 			target->delete_after_run = options->run_once;
 			target->args = options->args;
@@ -426,7 +489,35 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 		case COMMAND_STATIC_LIB:
 			target->type = TARGET_TYPE_STATIC_LIB;
 			break;
-		default:
+		case COMMAND_SOURCE_LIB:
+			target->type = TARGET_TYPE_SOURCE_LIB;
+			break;
+		case COMMAND_BUILD:
+BUILD:
+			if (target->type == TARGET_TYPE_BENCHMARK)
+			{
+				options->suppress_run = true;
+				goto BENCHMARK;
+			}
+			if (target->type == TARGET_TYPE_TEST)
+			{
+				options->suppress_run = true;
+				goto TEST;
+			}
+			FALLTHROUGH;
+		case COMMAND_MISSING:
+		case COMMAND_COMPILE:
+		case COMMAND_INIT:
+		case COMMAND_INIT_LIB:
+		case COMMAND_VENDOR_FETCH:
+		case COMMAND_UNIT_TEST:
+		case COMMAND_PRINT_SYNTAX:
+		case COMMAND_PROJECT:
+		case COMMAND_FETCH_SDK:
+		case COMMAND_FETCH:
+		case COMMAND_FETCH_INFO:
+		case COMMAND_FETCH_LIST:
+		case COMMAND_DOCGEN:
 			target->run_after_compile = false;
 			break;
 	}
@@ -447,7 +538,7 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 
 	target->backend = options->backend;
 
-	target->print_large_functions = options->print_large_functions;
+	target->removed_feature_list = options->removed_feature_names;
 	// Remove feature flags
 	FOREACH(const char *, remove_feature, options->removed_feature_names)
 	{
@@ -476,12 +567,17 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	target->read_stdin = options->read_stdin;
 
 	if (options->cc) target->cc = options->cc;
+	if (options->cflags) target->cflags = options->cflags;
 	set_if_updated(target->optlevel, options->optlevel);
 	set_if_updated(target->optsize, options->optsize);
 	set_if_updated(target->optsetting, options->optsetting);
 	set_if_updated(target->single_module, options->single_module);
+	set_if_updated(target->split_modules, options->split_modules);
 	set_if_updated(target->unroll_loops, options->unroll_loops);
 	set_if_updated(target->merge_functions, options->merge_functions);
+	set_if_updated(target->infinite_loop_detect, options->infinite_loop_detect);
+	set_if_updated(target->data_sections, options->data_sections);
+	set_if_updated(target->function_sections, options->function_sections);
 	set_if_updated(target->loop_vectorization, options->loop_vectorization);
 	set_if_updated(target->slp_vectorization, options->slp_vectorization);
 	set_if_updated(target->validation_level, options->validation_level);
@@ -494,10 +590,15 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	set_if_updated(target->arch_os_target, options->arch_os_target_override);
 	set_if_updated(target->reloc_model, options->reloc_model);
 	set_if_updated(target->use_stdlib, options->use_stdlib);
+	set_if_updated(target->static_analysis, options->static_analysis);
 	set_if_updated(target->link_libc, options->link_libc);
 	set_if_updated(target->custom_libc, options->custom_libc);
 	set_if_updated(target->emit_stdlib, options->emit_stdlib);
 	set_if_updated(target->win.crt_linking, options->win.crt_linking);
+	set_if_updated(target->win.subsystem, options->win.subsystem);
+	set_if_updated(target->feature.implicit_float, options->implicit_float);
+	set_if_updated(target->feature.soft_float, options->soft_float);
+	set_if_updated(target->feature.x86_struct_return, options->x86_struct_return);
 	set_if_updated(target->feature.fp_math, options->fp_math);
 	set_if_updated(target->feature.x86_vector_capability, options->x86_vector_capability);
 	set_if_updated(target->feature.x86_cpu_set, options->x86_cpu_set);
@@ -506,24 +607,34 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	set_if_updated(target->feature.win_debug, options->win_debug);
 	set_if_updated(target->linuxpaths.libc, options->linux_libc);
 	set_if_updated(target->feature.pass_win64_simd_as_arrays, options->win_64_simd);
+	set_if_updated(target->stack_probe, options->stack_probe);
+	set_if_updated(target->stack_protector, options->stack_protector);
 
 	OVERRIDE_IF_SET(output_dir);
+	OVERRIDE_IF_SET(extension);
+	OVERRIDE_IF_SET(no_compress);
 	OVERRIDE_IF_SET(panicfn);
 	OVERRIDE_IF_SET(testfn);
+	OVERRIDE_IF_SET(compiler_rt_module);
 	OVERRIDE_IF_SET(benchfn);
 	OVERRIDE_IF_SET(symtab_size);
 	OVERRIDE_IF_SET(max_vector_size);
 	OVERRIDE_IF_SET(max_stack_object_size);
 	OVERRIDE_IF_SET(max_macro_iterations);
+	OVERRIDE_IF_SET(max_generic_instances);
 	OVERRIDE_IF_SET(win.def);
 	OVERRIDE_IF_SET(no_entry);
 	OVERRIDE_IF_SET(echo_prefix);
+	OVERRIDE_IF_SET(stack_probe_size);
 
-	OVERRIDE_IF_SET(macos.sysroot);
 	OVERRIDE_IF_SET(win.sdk);
 	OVERRIDE_IF_SET(win.vs_dirs);
+	OVERRIDE_IF_SET(macos.sysroot);
 	OVERRIDE_IF_SET(macos.min_version);
 	OVERRIDE_IF_SET(macos.sdk_version);
+	OVERRIDE_IF_SET(ios.sysroot);
+	OVERRIDE_IF_SET(ios.min_version);
+	OVERRIDE_IF_SET(ios.sdk_version);
 	OVERRIDE_IF_SET(linuxpaths.crt);
 	OVERRIDE_IF_SET(linuxpaths.crtbegin);
 	OVERRIDE_IF_SET(android.ndk_path);
@@ -546,13 +657,20 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	if (!target->max_vector_size) target->max_vector_size = DEFAULT_VECTOR_WIDTH;
 	if (!target->max_stack_object_size) target->max_stack_object_size = DEFAULT_STACK_OBJECT_SIZE;
 	if (!target->max_macro_iterations) target->max_macro_iterations = DEFAULT_MAX_MACRO_ITERATIONS;
+	if (!target->max_generic_instances) target->max_generic_instances = DEFAULT_MAX_GENERIC_INSTANCES;
 	if (target->quiet && !options->verbosity_level) options->verbosity_level = -1;
+
+	if (target->stack_probe == STACK_PROBE_NOT_SET) target->stack_probe = STACK_PROBE_CALL;
 
 	switch (target->validation_level)
 	{
 		case VALIDATION_LENIENT:
+			update_warning_if_not_set(&target->warnings.sa_bugs, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.builtin, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.dead_code, WARNING_SILENT);
+			update_warning_if_not_set(&target->warnings.unused_parameter, WARNING_SILENT);
+			update_warning_if_not_set(&target->warnings.unused_local, WARNING_SILENT);
+			update_warning_if_not_set(&target->warnings.unknown_feature, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.recursive_contracts, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.deprecation, WARNING_SILENT);
 			update_warning_if_not_set(&target->warnings.method_visibility, WARNING_WARN);
@@ -562,6 +680,10 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 			target->validation_level = VALIDATION_STRICT;
 			FALLTHROUGH;
 		case VALIDATION_STRICT:
+			update_warning_if_not_set(&target->warnings.sa_bugs, WARNING_WARN);
+			update_warning_if_not_set(&target->warnings.unknown_feature, WARNING_WARN);
+			update_warning_if_not_set(&target->warnings.unused_parameter, WARNING_SILENT);
+			update_warning_if_not_set(&target->warnings.unused_local, WARNING_SILENT);
 			update_warning_if_not_set(&target->warnings.builtin, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.dead_code, WARNING_WARN);
 			update_warning_if_not_set(&target->warnings.deprecation, WARNING_WARN);
@@ -570,32 +692,46 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 			update_warning_if_not_set(&target->warnings.recursive_contracts, WARNING_ERROR);
 			break;
 		case VALIDATION_OBNOXIOUS:
+			update_warning_if_not_set(&target->warnings.sa_bugs, WARNING_ERROR);
+			update_warning_if_not_set(&target->warnings.unknown_feature, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.builtin, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.dead_code, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.deprecation, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.recursive_contracts, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.method_visibility, WARNING_ERROR);
 			update_warning_if_not_set(&target->warnings.methods_not_resolved, WARNING_ERROR);
+			update_warning_if_not_set(&target->warnings.unused_parameter, WARNING_ERROR);
+			update_warning_if_not_set(&target->warnings.unused_local, WARNING_ERROR);
 			break;
 	}
+	update_warning(&target->warnings.sa_bugs, options->warnings.sa_bugs);
 	update_warning(&target->warnings.builtin, options->warnings.builtin);
 	update_warning(&target->warnings.dead_code, options->warnings.dead_code);
 	update_warning(&target->warnings.recursive_contracts, options->warnings.recursive_contracts);
+	update_warning(&target->warnings.unknown_feature, options->warnings.unknown_feature);
 	update_warning(&target->warnings.deprecation, options->warnings.deprecation);
 	update_warning(&target->warnings.method_visibility, options->warnings.method_visibility);
 	update_warning(&target->warnings.methods_not_resolved, options->warnings.methods_not_resolved);
+	update_warning(&target->warnings.unused_local, options->warnings.unused_local);
+	update_warning(&target->warnings.unused_parameter, options->warnings.unused_parameter);
+
+	if (options->keep_object_files)
+	{
+		target->emit_object_files = true;
+		target->keep_object_files = true;
+	}
 
 	target->print_linking = options->print_linking || options->verbosity_level > 1;
 
-	for (size_t i = 0; i < options->linker_arg_count; i++)
+	for (int i = 0; i < options->linker_arg_count; i++)
 	{
 		vec_add(target->link_args, options->linker_args[i]);
 	}
-	for (size_t i = 0; i < options->linker_lib_dir_count; i++)
+	for (int i = 0; i < options->linker_lib_dir_count; i++)
 	{
 		vec_add(target->linker_libdirs, options->linker_lib_dir[i]);
 	}
-	for (size_t i = 0; i < options->linker_lib_count; i++)
+	for (int i = 0; i < options->linker_lib_count; i++)
 	{
 		vec_add(target->linker_libs, options->linker_libs[i]);
 	}
@@ -610,15 +746,23 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	target->emit_llvm = options->emit_llvm;
 	target->build_threads = options->build_threads;
 	target->emit_asm = options->emit_asm;
-	target->print_stats = options->verbosity_level >= 2;
+	target->stats = options->stats_mode != STATS_NOT_SET ? options->stats_mode : (options->verbosity_level >= 2 ? STATS_SUMMARY : STATS_NONE);
+	if (options->stats_file)
+	{
+		if (options->stats_mode != STATS_NOT_SET && options->stats_mode != STATS_JSON) error_exit("--stats-file can only be used with --stats=json.");
+		target->stats = STATS_JSON;
+		target->stats_file = options->stats_file;
+	}
+	target->collect_stats = target->stats != STATS_NONE;
+	target->collect_stats_lists = target->stats == STATS_FULL || target->stats == STATS_JSON;
 
 #if defined(__linux__) && __linux__
 	static bool libc_detected = false;
 	if (!libc_detected)
 	{
 		if (file_exists("/lib/libc.so.6") || file_exists("/usr/lib/libc.so.6") || file_exists("/lib64/libc.so.6") ||
-		    file_exists("/lib/x86_64-linux-gnu/libc.so.6") || file_exists("/usr/lib/x86_64-linux-gnu/libc.so.6") ||
-		    file_exists("/lib/aarch64-linux-gnu/libc.so.6") || file_exists("/usr/lib/aarch64-linux-gnu/libc.so.6"))
+			file_exists("/lib/x86_64-linux-gnu/libc.so.6") || file_exists("/usr/lib/x86_64-linux-gnu/libc.so.6") ||
+			file_exists("/lib/aarch64-linux-gnu/libc.so.6") || file_exists("/usr/lib/aarch64-linux-gnu/libc.so.6"))
 		{
 			default_libc = LINUX_LIBC_GNU;
 		}
@@ -632,10 +776,10 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	if (target->linuxpaths.libc == LINUX_LIBC_NOT_SET) target->linuxpaths.libc = default_libc;
 
 	bool is_static = false;
-	for (size_t i = 0; i < options->linker_arg_count; i++)
+	for (int i = 0; i < options->linker_arg_count; i++)
 	{
 		const char *arg = options->linker_args[i];
-		if (strcmp(arg, "-static") == 0 || strcmp(arg, "--static") == 0 || strcmp(arg, "static") == 0)
+		if (str_eq(arg, "-static") || str_eq(arg, "--static") || str_eq(arg, "static"))
 		{
 			is_static = true;
 			break;
@@ -661,11 +805,13 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 		WARNING("Statically linking against glibc produces binaries that still require glibc shared libraries at runtime for NSS/dns lookups. Consider targeting musl instead using `-linux-libc=musl --linker=builtin`.");
 	}
 
-	target->benchmarking = options->benchmarking;
-	target->testing = options->testing;
+	target->build_benchmark = options->build_benchmark;
+	target->build_test = options->build_test;
 	target->docgen = options->command == COMMAND_DOCGEN;
 	target->docgen_json_out = options->docgen_json_out;
 	target->docgen_append = options->docgen_append;
+	// Project targets ignore '-o', docgen keeps it for its own output.
+	target->docgen_out = options->output_name;
 	target->silent = options->verbosity_level < 0;
 	switch (options->sanitize_mode)
 	{
@@ -686,6 +832,12 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	if (target->arch_os_target == ARCH_OS_TARGET_DEFAULT)
 	{
 		error_exit("Unable to detect the default target, please set an explicit --target value.");
+	}
+
+	if ((target->arch_os_target == ANDROID_AARCH64 || target->arch_os_target == ANDROID_X86_64)
+		&& target->android.api_version <= 0)
+	{
+		target->android.api_version = 30; // 30 = Android 11
 	}
 
 	target->emit_only = options->emit_only;
@@ -721,7 +873,7 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	set_output_dir_from_options(&target->ir_file_dir, options->llvm_out, "llvm", target_name, target->output_dir);
 	set_output_dir_from_options(&target->asm_file_dir, options->asm_out, "asm", target_name, target->output_dir);
 	set_output_dir_from_options(&target->header_file_dir, options->header_out, "headers", target_name, target->output_dir);
-	if (target->type == TARGET_TYPE_OBJECT_FILES)
+	if (target->type == TARGET_TYPE_OBJECT_FILES || target->keep_object_files)
 	{
 		set_output_dir_from_options(&target->object_file_dir, options->obj_out, "obj", target_name, target->output_dir);
 	}
@@ -759,16 +911,9 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 			target->output_ast = true;
 			break;
 	}
-	if (options->benchmark_mode)
-	{
-		target->benchmark_output = true;
-		target->emit_llvm = false;
-		target->emit_asm = false;
-		target->emit_object_files = false;
-	}
 	if (options->lsp_mode)
 	{
-		target->lsp_output = true;
+		target->lsp_output = options->lsp_mode;
 		target->emit_llvm = false;
 		target->emit_asm = false;
 		target->emit_object_files = false;
@@ -784,10 +929,33 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	{
 		target->emit_object_files = false;
 	}
+	if (target->backend == BACKEND_C)
+	{
+		if (target->emit_llvm)
+		{
+			error_exit("'--emit-llvm' is not supported with the C backend.");
+		}
+		if (target->emit_asm)
+		{
+			error_exit("'--emit-asm' is not supported with the C backend.");
+		}
+	}
 	if (options->output_name && target->emit_object_files
 		&& target->single_module != SINGLE_MODULE_ON && target->type == TARGET_TYPE_OBJECT_FILES)
 	{
 		error_exit("'-o' cannot be used when generating multiple output files, try using '--single-module=yes' to compile into a single object file.");
+	}
+	if (options->project_version_override)
+	{
+		target->version = options->project_version_override;
+		target->version_override = true;
+	}
+	if (options->authors_add)
+	{
+		AuthorEntry *authors = NULL;
+		FOREACH(AuthorEntry, entry, target->authors) vec_add(authors, entry);
+		FOREACH(AuthorEntry, entry, options->authors_add) author_list_add(&authors, entry);
+		target->authors = authors;
 	}
 	for (int i = 0; i < options->lib_dir_count; i++)
 	{
@@ -799,10 +967,32 @@ static void update_build_target_from_options(BuildTarget *target, BuildOptions *
 	}
 	if (target->optsetting == OPT_SETTING_NOT_SET) target->optsetting = OPT_SETTING_O0;
 	update_build_target_with_opt_level(target, target->optsetting);
+	if (target->backend == BACKEND_C || target->single_module == SINGLE_MODULE_ON || target->type == TARGET_TYPE_STATIC_LIB)
+	{
+		target->split_modules = SPLIT_MODULES_OFF;
+	}
 	if (target->link_libc == LINK_LIBC_NOT_SET)
 	{
 		target->link_libc = libc_from_arch_os(target->arch_os_target);
 	}
+}
+
+/**
+ * Docgen documents a project target, unless it is given files or directories.
+ * A project target takes precedence over a file or directory with the same name, use './<name>' for the latter.
+ */
+void docgen_select_target(BuildOptions *options)
+{
+	if (vec_size(options->files) > 0 && project_has_target(options->files[0]))
+	{
+		if (vec_size(options->files) > 1)
+		{
+			error_exit("'%s' is a project target, docgen cannot combine a target with files or directories.", options->files[0]);
+		}
+		options->target_select = options->files[0];
+		options->files = NULL;
+	}
+	options->is_project = vec_size(options->files) == 0;
 }
 
 void init_default_build_target(BuildTarget *target, BuildOptions *options)
@@ -833,7 +1023,12 @@ void init_build_target(BuildTarget *target, BuildOptions *options)
 	}
 
 
-	*target = *project_select_target(filename, project, options->target_select);
+	BuildTarget *selected = project_select_target(filename, project, options->target_select, options->command);
+	if (selected->env_expand_error) error_exit("%s", selected->env_expand_error);
+	*target = *selected;
+	// The dependencies are built by separate invocations, which must not build them again, and 'clean' and 'docgen' leave them alone.
+	bool build_dependencies = !options->no_deps && options->command != COMMAND_DOCGEN;
+	target->depends_on = build_dependencies ? project_dependency_order(filename, project, selected) : NULL;
 
 	if (project_path) target->project_dir = str_dup(project_path);
 	update_build_target_from_options(target, options);

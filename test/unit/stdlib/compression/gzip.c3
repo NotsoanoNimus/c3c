@@ -1,6 +1,6 @@
 module std::compression::gzip_test;
 import std::compression::gzip @public;
-import std::io;
+import std::io, std::math, std::compression::deflate;
 
 fn void gzip_fhcrc() @test
 {
@@ -319,4 +319,280 @@ fn void gzip_truncated_header() @test
 		return;
 	}
 	assert(false, "expected IO_ERROR for truncated header");
+}
+
+struct PipeReader (InStream) @local
+{
+	char[] data;
+	usz pos;
+}
+
+// Delivers up to split_at bytes in one read, then 1 byte at a time.
+// Always returns UNSUPPORTED_OPERATION for seek (simulates a pipe).
+struct SplitAtReader (InStream) @local
+{
+	char[] data;
+	sz pos;
+	sz split_at;
+}
+
+fn sz? PipeReader.read(&self, char[] buffer) @dynamic
+{
+	if (self.pos >= self.data.len) return 0;
+	usz remaining = self.data.len - self.pos;
+	usz n = buffer.len < remaining ? buffer.len : remaining;
+	buffer[:n] = self.data[self.pos:n];
+	self.pos += n;
+	return (sz)n;
+}
+
+fn char? PipeReader.read_byte(&self) @dynamic
+{
+	if (self.pos >= self.data.len) return io::EOF~;
+	return self.data[self.pos++];
+}
+
+fn void? PipeReader.seek(&self, long offset, SeekOrigin origin = FROM_START) @dynamic
+{
+	return io::UNSUPPORTED_OPERATION~;
+}
+
+fn sz? SplitAtReader.read(&self, char[] buffer) @dynamic
+{
+	if (self.pos >= self.data.len) return 0;
+	sz available = self.data.len - self.pos;
+	sz limit = self.pos < self.split_at ? self.split_at - self.pos : 1;
+	sz n = math::min(buffer.len, math::min(limit, available));
+	buffer[:n] = self.data[self.pos:n];
+	self.pos += n;
+	return (sz)n;
+}
+
+fn char? SplitAtReader.read_byte(&self) @dynamic
+{
+	if (self.pos >= self.data.len) return io::EOF~;
+	return self.data[self.pos++];
+}
+
+fn void? SplitAtReader.seek(&self, long offset, SeekOrigin origin = FROM_START) @dynamic
+{
+	return io::UNSUPPORTED_OPERATION~;
+}
+
+fn void gzip_corrupt_footer_seekable() @test
+{
+	@pool()
+	{
+		DString ds; ds.tinit();
+		for (int i = 0; i < 20; i++) ds.append("The quick brown fox jumps over the lazy dog. ");
+		char[] gz = gzip::compress(tmem, (char[])ds.str_view())!!;
+		gz[^8] ^= 0xFF;
+		test::@error(gzip::uncompress_bytes(tmem, gz), gzip::CORRUPT_DATA);
+	};
+}
+
+fn void gzip_corrupt_footer_non_seekable() @test
+{
+	@pool()
+	{
+		DString ds;
+		for (int i = 0; i < 20; i++) ds.append("The quick brown fox jumps over the lazy dog. ");
+		char[] gz = gzip::compress(tmem, (char[])ds.str_view())!!;
+		gz[^8] ^= 0xFF;
+
+		PipeReader pr = { .data = gz };
+		ByteWriter bw; bw.tinit();
+		test::@error(gzip::uncompress_stream(&bw, &pr), gzip::CORRUPT_DATA);
+	};
+}
+
+fn void gzip_concat_nonseekable_9byte_overread() @test
+{
+	@pool()
+	{
+		char[] m1 = gzip::compress(tmem, "A")!!;
+		char[] m2 = gzip::compress(tmem, "B")!!;
+
+		char[] combined = alloc::alloc_array(tmem, char, m1.len + m2.len);
+		combined[:m1.len] = m1[..];
+		combined[m1.len..] = m2[..];
+
+		// m1 = [header=10][deflate=N][footer=8]
+		// split_at = 10 + N + 9 forces the BitReader's first fill to capture
+		// the full deflate block plus exactly 9 extra bytes (footer[0..7] + m2[0]).
+		sz deflate_len = m1.len - 18;
+		SplitAtReader sr = { .data = combined, .split_at = 10 + deflate_len + 9 };
+
+		ByteWriter bw; bw.tinit();
+		gzip::uncompress_stream(&bw, &sr)!!;
+		test::eq(bw.array_view(), "AB");
+	};
+}
+
+fn void gzip_seekable_backtrack() @test
+{
+	@pool()
+	{
+		char[] m1 = gzip::compress(tmem, "A")!!;
+		char[] combined = alloc::alloc_array(tmem, char, m1.len + 2);
+		combined[:m1.len] = m1[..];
+		combined[m1.len] = 'X';
+		combined[m1.len + 1] = 'Y';
+
+		ByteReader br = io::wrap_bytes(combined);
+		ByteWriter bw; bw.tinit();
+
+		GzipReader reader;
+		reader.init(&br)!!;
+		defer (void)reader.close();
+
+		char[16] buf;
+		sz n = reader.read(buf[..])!!;
+		test::eq(buf[:n], "A");
+
+		sz n_eof = reader.read(buf[..])!!;
+		test::eq(n_eof, 0);
+
+		char[2] trailing;
+		sz n_trailing = br.read(trailing[..])!!;
+		test::eq(n_trailing, 2);
+		test::eq(trailing[..], "XY");
+	};
+}
+
+fn void gzip_seekable_backtrack_1byte() @test
+{
+	@pool()
+	{
+		char[] m1 = gzip::compress(tmem, "A")!!;
+		char[] combined = alloc::alloc_array(tmem, char, m1.len + 1);
+		combined[:m1.len] = m1[..];
+		combined[m1.len] = 'X';
+
+		ByteReader br = io::wrap_bytes(combined);
+		ByteWriter bw; bw.tinit();
+
+		GzipReader reader;
+		reader.init(&br)!!;
+		defer (void)reader.close();
+
+		char[16] buf;
+		sz n = reader.read(buf[..])!!;
+		test::eq(buf[:n], "A");
+
+		sz n_eof = reader.read(buf[..])!!;
+		test::eq(n_eof, 0);
+
+		char[1] trailing;
+		sz n_trailing = br.read(trailing[..])!!;
+		test::eq(n_trailing, 1);
+		test::eq(trailing[..], "X");
+	};
+}
+
+fn void gzip_read_after_close() @test
+{
+	@pool()
+	{
+		char[] compressed = gzip::compress(tmem, "hello world")!!;
+		ByteReader br = io::wrap_bytes(compressed);
+		GzipReader reader;
+		reader.init(&br)!!;
+
+		char[5] buf;
+		sz n = reader.read(buf[..])!!;
+		test::eq(buf[:n], "hello");
+
+		reader.close()!!;
+
+		test::@error(reader.read(buf[..]), io::CLOSED);
+	};
+}
+
+fn char[] gzip_level_data(sz len)
+{
+	String[*] words = { "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta ", "eta ", "theta " };
+	char[] data = alloc::alloc_array(tmem, char, len);
+	ulong x = 4242;
+	sz pos = 0;
+	while (pos < len)
+	{
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		foreach (c : words[(x >> 20) % words.len])
+		{
+			if (pos == len) break;
+			data[pos++] = c;
+		}
+	}
+	return data;
+}
+
+fn void gzip_all_levels_roundtrip_test() @test
+{
+	char[] data = gzip_level_data(60_000);
+	for (int level = deflate::MIN_LEVEL; level <= deflate::MAX_LEVEL; level++)
+	{
+		char[] gz = gzip::compress(tmem, data, level: level)!!;
+		char[] back = gzip::uncompress_bytes(tmem, gz)!!;
+		test::eq(back, data);
+
+		char[] gz2 = gzip::compress(tmem, data, true, "extra", "name.txt", "a comment", level)!!;
+		Gzip decoded = gzip::uncompress(tmem, gz2)!!;
+		test::eq(decoded.uncompressed, data);
+		test::eq(decoded.filename, "name.txt");
+	}
+}
+
+fn void gzip_level_sets_xfl_test() @test
+{
+	char[] data = gzip_level_data(5000);
+	// RFC 1952 section 2.3.1: XFL is 2 for the best compression, 4 for the fastest, 0 otherwise.
+	char[] fast = gzip::compress(tmem, data, level: deflate::MIN_LEVEL)!!;
+	char[] best = gzip::compress(tmem, data, level: deflate::MAX_LEVEL)!!;
+	char[] normal = gzip::compress(tmem, data)!!;
+	assert(fast[8] == 4, "Fastest level should set XFL to 4");
+	assert(best[8] == 2, "Best level should set XFL to 2");
+	assert(normal[8] == 0, "Default level should leave XFL at 0");
+}
+
+fn void gzip_default_level_is_explicit_default_test() @test
+{
+	char[] data = gzip_level_data(40_000);
+	char[] implicit = gzip::compress(tmem, data)!!;
+	char[] explicit = gzip::compress(tmem, data, level: deflate::DEFAULT_LEVEL)!!;
+	test::eq(implicit, explicit);
+}
+
+fn void gzip_higher_level_is_smaller_test() @test
+{
+	char[] data = gzip_level_data(200_000);
+	char[] fast = gzip::compress(tmem, data, level: deflate::MIN_LEVEL)!!;
+	char[] best = gzip::compress(tmem, data, level: deflate::MAX_LEVEL)!!;
+	assert(best.len < fast.len, "The highest level must beat the lowest");
+}
+
+fn void gzip_writer_with_level_test() @test
+{
+	char[] data = gzip_level_data(100_000);
+	foreach (int level : { 1, 6, 9 })
+	{
+		ByteWriter bw;
+		bw.tinit();
+		GzipWriter* gz = mem::tnew(GzipWriter);
+		gz.init(tmem, &bw, level: level)!!;
+		sz pos = 0;
+		sz step = 1;
+		while (pos < data.len)
+		{
+			sz n = math::min(step, data.len - pos);
+			gz.write(data[pos:n])!!;
+			pos += n;
+			step = step % 2999 + 1 + step / 5;
+		}
+		gz.close()!!;
+		char[] back = gzip::uncompress_bytes(tmem, bw.array_view())!!;
+		test::eq(back, data);
+	}
 }

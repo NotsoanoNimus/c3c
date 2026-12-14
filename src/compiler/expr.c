@@ -8,8 +8,9 @@
 #include "compiler_internal.h"
 
 static inline bool expr_list_is_constant_eval(Expr **exprs);
-static inline bool expr_unary_addr_is_constant_eval(Expr *expr);
-static inline ConstInitializer *initializer_for_index(ConstInitializer *initializer, ArraySize index, bool from_back);
+static bool expr_addr_is_constant_eval(Expr *inner);
+static bool expr_subscript_addr_is_constant_eval(Expr *subscript);
+static inline ConstInitializer *initializer_for_index(ConstInitializer *initializer, ArrayIndex index, bool from_back);
 
 const char *expr_kind_to_string(ExprKind kind)
 {
@@ -213,7 +214,6 @@ RETRY:
 		case EXPR_DECL:
 		case EXPR_CALL:
 		case EXPR_CATCH:
-		case EXPR_MACRO_BODY_EXPANSION:
 		case EXPR_TRY:
 		case EXPR_TRY_UNWRAP_CHAIN:
 		case EXPR_POST_UNARY:
@@ -232,6 +232,23 @@ RETRY:
 		case EXPR_SLICE_LEN:
 		case EXPR_TWO:
 			return false;
+		case EXPR_MACRO_BODY_EXPANSION:
+		{
+			FOREACH_IDX(i, Decl *, d, expr->body_expansion_expr.declarations)
+			{
+				switch (d->var.kind)
+				{
+					case VARDECL_PARAM_CT:
+					case VARDECL_PARAM_CT_TYPE:
+					case VARDECL_PARAM_EXPR:
+						break;
+					default:
+						return false;
+				}
+			}
+			if (!expr->body_expansion_expr.first_stmt) return true;
+			return ast_is_compile_time(astptr(expr->body_expansion_expr.first_stmt));
+		}
 		case UNRESOLVED_EXPRS:
 			UNREACHABLE
 		case EXPR_VECTOR_FROM_ARRAY:
@@ -321,28 +338,7 @@ RETRY:
 			expr = exprptr(expr->subscript_expr.expr);
 			goto RETRY;
 		case EXPR_SUBSCRIPT_ADDR:
-			if (!exprid_is_runtime_const(expr->subscript_expr.index.expr)) return false;
-			expr = exprptr(expr->subscript_expr.expr);
-			if (type_flatten(expr->type)->type_kind == TYPE_SLICE) return false;
-			if (expr->expr_kind == EXPR_IDENTIFIER)
-			{
-				Decl *decl = expr->ident_expr;
-				if (decl->decl_kind == DECL_VAR)
-				{
-					switch (decl->var.kind)
-					{
-						case VARDECL_CONST:
-						case VARDECL_GLOBAL:
-							break;
-						case VARDECL_LOCAL:
-							if (decl->var.is_static) break;
-						default:
-							return false;
-					}
-					return true;
-				}
-			}
-			goto RETRY;
+			return expr_subscript_addr_is_constant_eval(expr);
 		case EXPR_TERNARY:
 			ASSERT(!exprid_is_runtime_const(expr->ternary_expr.cond) && !expr->ternary_expr.is_const);
 			return false;
@@ -356,7 +352,7 @@ RETRY:
 				case UNARYOP_ERROR:
 					return false;
 				case UNARYOP_ADDR:
-					return expr_unary_addr_is_constant_eval(expr);
+					return expr_addr_is_constant_eval(expr->unary_expr.expr);
 				case UNARYOP_TADDR:
 					expr = expr->unary_expr.expr;
 					goto RETRY;
@@ -398,10 +394,23 @@ static inline bool expr_list_is_constant_eval(Expr **exprs)
 	return true;
 }
 
-static inline bool expr_unary_addr_is_constant_eval(Expr *expr)
+static bool expr_subscript_addr_is_constant_eval(Expr *subscript)
 {
-	// An address is never a constant value.
-	Expr *inner = expr->unary_expr.expr;
+	if (!exprid_is_runtime_const(subscript->subscript_expr.index.expr)) return false;
+	Expr *parent = exprptr(subscript->subscript_expr.expr);
+	switch (type_flatten(parent->type)->type_kind)
+	{
+		case TYPE_POINTER:
+			return expr_is_runtime_const(parent);
+		case TYPE_SLICE:
+			return false;
+		default:
+			return expr_addr_is_constant_eval(parent);
+	}
+}
+
+static bool expr_addr_is_constant_eval(Expr *inner)
+{
 	if (IS_OPTIONAL(inner)) return false;
 RETRY:;
 	switch (inner->expr_kind)
@@ -411,6 +420,11 @@ RETRY:;
 		case EXPR_ACCESS_RESOLVED:
 			inner = inner->access_resolved_expr.parent;
 			goto RETRY;
+		case EXPR_SUBSCRIPT:
+			return expr_subscript_addr_is_constant_eval(inner);
+		case EXPR_UNARY:
+			if (inner->unary_expr.operator != UNARYOP_DEREF) return false;
+			return expr_is_runtime_const(inner->unary_expr.expr);
 		case EXPR_CONST:
 		case EXPR_INITIALIZER_LIST:
 		case EXPR_DESIGNATED_INITIALIZER_LIST:
@@ -420,31 +434,7 @@ RETRY:;
 		{
 			// The address of an identifier is side effect free.
 			Decl *decl = inner->ident_expr;
-			if (decl->decl_kind == DECL_FUNC) return true;
-			if (decl->decl_kind != DECL_VAR) return false;
-			switch (decl->var.kind)
-			{
-				case VARDECL_CONST:
-				case VARDECL_GLOBAL:
-					// Fine for both local and global init.
-					return true;
-				case VARDECL_LOCAL:
-					// Getting the address of a local can never be constant init unless it is static.
-					return decl->var.is_static;
-				case VARDECL_PARAM:
-				case VARDECL_MEMBER:
-				case VARDECL_BITMEMBER:
-				case VARDECL_PARAM_CT:
-				case VARDECL_PARAM_CT_TYPE:
-				case VARDECL_PARAM_EXPR:
-				case VARDECL_LOCAL_CT:
-				case VARDECL_LOCAL_CT_TYPE:
-				case VARDECL_UNWRAPPED:
-				case VARDECL_ERASE:
-				case VARDECL_REWRAPPED:
-					// None of these are constant.
-					return false;
-			}
+			return decl_is_global_ref(decl);
 		}
 		default:
 			return false;
@@ -500,7 +490,7 @@ Expr *expr_generate_decl(Decl *decl, Expr *assign)
 	return expr_decl;
 }
 
-static inline ConstInitializer *initializer_for_index(ConstInitializer *initializer, ArraySize index, bool from_back)
+static inline ConstInitializer *initializer_for_index(ConstInitializer *initializer, ArrayIndex index, bool from_back)
 {
 	switch (initializer->kind)
 	{
@@ -511,7 +501,7 @@ static inline ConstInitializer *initializer_for_index(ConstInitializer *initiali
 			return initializer;
 		case CONST_INIT_ARRAY_FULL:
 		{
-			unsigned len = vec_size(initializer->init_array_full);
+			int len = vec_size(initializer->init_array_full);
 			if (from_back)
 			{
 				if (index > len || !index) return NULL;
@@ -523,7 +513,7 @@ static inline ConstInitializer *initializer_for_index(ConstInitializer *initiali
 		{
 			if (from_back)
 			{
-				ArraySize len = initializer->type->array.len;
+				ArrayIndex len = initializer->type->array.len;
 				if (index > len || !index) return NULL;
 				index = len - index;
 			}
@@ -572,8 +562,9 @@ void expr_rewrite_to_const_zero(Expr *expr, Type *type)
 			expr->const_expr.fault = NULL;
 			expr->resolve_status = RESOLVE_DONE;
 			break;
-		case TYPE_CONSTDEF:
-			expr_rewrite_const_int(expr, type, 0);
+		case TYPE_CONSTSET:
+			expr_rewrite_to_const_zero(expr, type_flatten(type));
+			cast_no_check(expr, type, false);
 			return;
 		case TYPE_ENUM:
 			expr->const_expr.const_kind = CONST_ENUM;
@@ -652,7 +643,7 @@ Expr *expr_from_const_expr_at_index(Expr *expr, ArrayIndex index)
 	}
 	UNREACHABLE
 }
-bool expr_rewrite_to_const_initializer_index(Type *list_type, ConstInitializer *list, Expr *result, unsigned index, bool from_back)
+bool expr_rewrite_to_const_initializer_index(Type *list_type, ConstInitializer *list, Expr *result, int index, bool from_back)
 {
 	ConstInitializer *initializer = initializer_for_index(list, index, from_back);
 	ConstInitType kind = initializer ? initializer->kind : CONST_INIT_ZERO;
@@ -1013,7 +1004,7 @@ Expr *expr_new_const_initializer(SourceLocId loc, Type *type, ConstInitializer *
 	return expr;
 }
 
-Expr *expr_new_const_bool(int loc, Type *type, bool value)
+Expr *expr_new_const_bool(SourceLocId loc, Type *type, bool value)
 {
 	Expr *expr = expr_calloc();
 	expr->expr_kind = EXPR_CONST;
@@ -1025,6 +1016,8 @@ Expr *expr_new_const_bool(int loc, Type *type, bool value)
 	expr->resolve_status = RESOLVE_DONE;
 	return expr;
 }
+
+
 
 Expr *expr_new_const_null(SourceLocId loc, Type *type)
 {

@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdarg.h>
@@ -25,22 +26,35 @@
 #define MAX_STACK_OBJECT_SIZE (256 * 1024)
 #define MAX_MACRO_ITERATIONS 0xFFFFFF
 #define DEFAULT_MAX_MACRO_ITERATIONS 0xFFFFF
+#define MAX_GENERIC_INSTANCES 0xFFFFFF
+#define DEFAULT_MAX_GENERIC_INSTANCES 4096
 #define DEFAULT_VECTOR_WIDTH 4096
 #define DEFAULT_STACK_OBJECT_SIZE 64
-#define MAX_ARRAY_SIZE (2U * 1024U * 1024U * 1024U)
-#define MAX_SOURCE_LOCATION_LEN 255
-#define MAX_STRUCT_SIZE (2U * 1024U * 1024U * 1024U)
+#define MAX_ARRAY_SIZE   ((ByteSize)0x40000000)
+#define MAX_SOURCE_LOCATION_LEN ((uint32_t)INT32_MAX)
+#define MAX_STRUCT_SIZE  ((ByteSize)0x40000000)
+#define MAX_STRUCT_PADDING 0xFFFF
+#define MAX_ALIGNMENT   ((AlignSize)0x10000000)
+#define MAX_TYPE_SIZE    ((ByteSize)0x40000000)
+
 #define PROJECT_JSON "project.json"
 #define PROJECT_JSON5 "project.json5"
 
 #if defined( _WIN32 ) || defined( __WIN32__ ) || defined( _WIN64 )
 #define PLATFORM_WINDOWS 1
 #define PLATFORM_POSIX 0
+#define PLATFORM_LINUX 0
 #define STRCASECMP _stricmp
 #define STRNCASECMP _strnicmp
 #else
 #define PLATFORM_WINDOWS 0
 #define PLATFORM_POSIX 1
+#if defined(__linux__) || defined(__gnu_linux__)
+#define PLATFORM_LINUX 1
+#else
+#define PLATFORM_LINUX 0
+#endif
+
 #include <strings.h>
 #define STRCASECMP strcasecmp
 #define STRNCASECMP strncasecmp
@@ -88,10 +102,16 @@
 #define INLINE __attribute__((always_inline)) static inline
 #define FORMAT_STR
 #define FORMAT(__X__, __Y__) __attribute__((format (printf, __X__, __Y__)))
+	#if defined(__OpenBSD__)
+		#define NONSTRING
+	#else
+		#define NONSTRING __attribute__((nonstring))
+	#endif
 #elif defined(_MSC_VER)
 #define FALLTHROUGH ((void)0)
 #define INLINE static __forceinline
 #define NORETURN __declspec(noreturn)
+#define NONSTRING
 #define UNUSED
 #define PACK( __Declaration__ ) __pragma( pack(push, 1) ) __Declaration__ __pragma( pack(pop))
 // On msvc when using /analyze flag it is possible to have printf-style format strings compiler warnings
@@ -113,6 +133,7 @@
 #define FALLTHROUGH ((void)0)
 #define UNUSED
 #define NORETURN
+#define NONSTRING
 #define FORMAT_STR
 #define FORMAT(__X__, __Y__)
 #endif
@@ -122,6 +143,7 @@
 	if (!debug_log) break; \
 	printf("-- INFO: "); printf(_string, ##__VA_ARGS__); printf("\n"); \
   } while (0)
+extern bool debug_log; //for emscripten c3c compilation
 #ifdef NDEBUG
 #define REMINDER(_string, ...) do {} while (0)
 #define DEBUG_LOG(_string, ...) do {} while(0)
@@ -159,3 +181,19 @@ void evprintf(const char *format, va_list list);
 void eprintf(const char *format, ...);
 NORETURN FORMAT(1, 2) void error_exit(FORMAT_STR const char *format, ...);
 
+void stats_set_colour(bool colour);
+void stats_banner(const char *title);
+void stats_section(const char *title);
+void stats_table(const char *caption, bool indexed, int name_width);
+void stats_header(const char *name, int columns, ...);
+void stats_table_rule(void);
+void stats_row(int index, const char *name, int columns, ...);
+void stats_bar_row(const char *name, double bar, int columns, ...);
+void stats_total_row(const char *name, int columns, ...);
+void stats_note(const char *note);
+const char *stats_fmt(const char *format, ...);
+const char *stats_int(int64_t value);
+const char *stats_kb(int64_t bytes);
+const char *stats_ms(double seconds);
+const char *stats_percent(double fraction);
+const char *stats_duration(double seconds);

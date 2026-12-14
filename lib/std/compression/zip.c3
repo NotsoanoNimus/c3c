@@ -12,10 +12,11 @@
 module std::compression::zip;
 import std::io, std::collections::list, std::hash::crc32, std::time, std::math;
 import std::encoding::codepage, std::compression::deflate;
-import std::crypto::aes, std::hash::sha1;
+import std::crypto::aes, std::hash::sha1, std::sort;
 import libc;
 
-faultdef
+excuse
+{
 	INVALID_ARGUMENT,
 	IO_ERROR,
 	CORRUPTED_DATA,
@@ -24,8 +25,9 @@ faultdef
 	PASSWORD_NEEDED,
 	PASSWORD_MISMATCH,
 	UNSUPPORTED_METHOD,
-	INVALID_PATH;
-
+	INVALID_PATH,
+	OVERLAPPING_ENTRIES
+}
 <*
  Describes a single entry within a ZIP archive.
 *>
@@ -57,7 +59,7 @@ struct ZipArchive
 	String comment;
 }
 
-constdef ZipMethod : UShortLE
+constset ZipMethod : UShortLE
 {
 	STORE = {0},
 	DEFLATE = {8},
@@ -89,41 +91,19 @@ fn ZipArchive? open(Allocator allocator, String path, String mode = "r")
 	if (mode != "r") return INVALID_ARGUMENT~;
 
 	File f = file::open(path, "rb")!;
-	defer catch (void)f.close();
-
-	long file_size = f.size()!!;
-
-	if (file_size < ZipEOCD::size) return CORRUPTED_DATA~;
-
-	long search_start = file_size > ZipEOCD::size + 65535LL ? file_size - (ZipEOCD::size + 65535LL) : 0;
-
-	ZipEOCD eocd;
-	bool found = false;
-
-	for (long pos = file_size - ZipEOCD::size; pos >= search_start; pos--)
+	// The handle belongs to the archive once it has been created, and archive.close() closes it.
+	bool owned = false;
+	defer catch
 	{
-		if (pos > sz::max) return io::OVERFLOW~;
-		f.seek(pos)!;
-		UIntLE sig;
-		if (io::read_any(&f, &sig)! != 4) break;
-
-		if (sig.val == ZIP_EOCD_SIG)
-		{
-			f.seek(pos)!;
-			if (io::read_any(&f, &eocd)! == ZipEOCD::size)
-			{
-				long expected_end = pos + ZipEOCD::size + eocd.comment_len.val;
-				if (expected_end == file_size)
-				{
-					found = true;
-					break;
-				}
-			}
-		}
-		if (pos == 0) break;
+		if (!owned) (void)f.close();
 	}
 
-	if (!found) return CORRUPTED_DATA~;
+	long file_size = f.size()!;
+	if (file_size < ZipEOCD::size) return CORRUPTED_DATA~;
+
+	ZipEOCD eocd;
+	long eocd_pos;
+	if (!_find_eocd(&f, file_size, &eocd, &eocd_pos)!) return CORRUPTED_DATA~;
 
 	ZipArchive archive;
 	archive.allocator = allocator;
@@ -131,151 +111,39 @@ fn ZipArchive? open(Allocator allocator, String path, String mode = "r")
 	archive.entries.init(allocator);
 	archive.path = path.copy(allocator);
 	archive.mode = mode.copy(allocator);
+	owned = true;
+	defer catch (void)archive.close();
 
-	if (eocd.comment_len.val > 0)
+	if (eocd.comment_len.val)
 	{
 		char[] comment_data = alloc::alloc_array(allocator, char, (sz)eocd.comment_len.val);
 		defer alloc::free(allocator, comment_data);
-		if (archive.file.read(comment_data)! == (sz)eocd.comment_len.val)
+		archive.file.seek(eocd_pos + ZipEOCD::size)!;
+		if (io::read_buffer(archive.file, comment_data)! == (sz)eocd.comment_len.val)
 		{
-			archive.comment = codepage::decode(allocator, comment_data, CP437)!!;
+			archive.comment = codepage::decode(allocator, comment_data, CP437)!;
 		}
 	}
 
-	defer catch (void)archive.close();
+	long cd_offset = eocd.cd_offset.val;
+	long num_entries = eocd.num_entries.val;
 
-	if (eocd.cd_offset.val > (uint)sz::max) return io::OVERFLOW~;
-	archive.file.seek(eocd.cd_offset.val)!;
-
-	sz num_entries = eocd.num_entries.val;
-
-
-	// ZIP64 check
-	if (eocd.num_entries.val == 0xFFFF || eocd.cd_offset.val == 0xFFFFFFFF)
+	// ZIP64: the 32 bit fields are saturated, the real values are in the ZIP64 end record.
+	bool needs_zip64 = eocd.num_entries.val == 0xFFFF || eocd.cd_offset.val == 0xFFFFFFFF || eocd.cd_size.val == 0xFFFFFFFF;
+	if (needs_zip64)
 	{
-		sz locator_pos = (sz)file_size - ZipEOCD::size - Zip64Locator::size;
-		if (locator_pos >= 0)
-		{
-			archive.file.seek(locator_pos)!;
-			Zip64Locator locator;
-			if (try n = archive.file.read(((char*)&locator)[:Zip64Locator::size]))
-			{
-				if (n == Zip64Locator::size && locator.signature.val == ZIP64_LOCATOR_SIG)
-				{
-					if (locator.offset_eocd.val > sz::max) return io::OVERFLOW~;
-					archive.file.seek(locator.offset_eocd.val)!;
-					Zip64EOCD eocd64;
-					io::read_any(archive.file, &eocd64)!;
-					if (eocd64.signature.val == ZIP64_EOCD_SIG)
-					{
-						if (eocd64.offset_cd.val > sz::max) return io::OVERFLOW~;
-						archive.file.seek(eocd64.offset_cd.val)!!;
-						num_entries = (sz)eocd64.count_total.val;
-					}
-				}
-			}
-		}
+		bool found = _read_zip64_cd(archive.file, eocd_pos, &cd_offset, &num_entries)!;
+		// 0xFFFF entries and 0xFFFFFFFF sized fields are valid values without a ZIP64 record, except for the offset.
+		if (!found && eocd.cd_offset.val == 0xFFFFFFFF) return CORRUPTED_DATA~;
 	}
 
-	for (sz i = 0; i < num_entries; i++)
+	// Every central directory header takes at least ZipCDH::size bytes.
+	if (cd_offset < 0 || cd_offset > eocd_pos || num_entries < 0 || num_entries > (eocd_pos - cd_offset) / ZipCDH::size) return CORRUPTED_DATA~;
+	archive.file.seek(cd_offset)!;
+
+	for (long i = 0; i < num_entries; i++)
 	{
-		ZipCDH cdh;
-		if (io::read_any(archive.file, &cdh)! != ZipCDH::size) break;
-		if (cdh.signature.val != ZIP_CDH_SIG) break;
-
-		char[] raw_name = alloc::alloc_array(allocator, char, cdh.filename_len.val);
-		if (archive.file.read(raw_name)! != (sz)cdh.filename_len.val)
-		{
-			alloc::free(allocator, raw_name);
-			break;
-		}
-
-		String name;
-		bool is_utf8 = (cdh.flags.val & 0x0800) != 0;
-		if (is_utf8 || is_valid_utf8(raw_name))
-		{
-			name = (String)raw_name;
-		}
-		else
-		{
-			name = (String)codepage::decode(allocator, raw_name, CP437)!!;
-			alloc::free(allocator, raw_name.ptr);
-		}
-
-		char[] extra_field;
-		if (cdh.extra_field_len.val > 0)
-		{
-			extra_field = alloc::alloc_array(allocator, char, cdh.extra_field_len.val);
-			archive.file.read(extra_field)!;
-		}
-
-		archive.file.seek(cdh.comment_len.val, FROM_CURSOR)!;
-
-		long uncompressed_size = cdh.uncompressed_size.val;
-		long compressed_size = cdh.compressed_size.val;
-		long offset = cdh.relative_offset.val;
-
-		if (cdh.uncompressed_size.val == 0xFFFFFFFF || cdh.compressed_size.val == 0xFFFFFFFF || cdh.relative_offset.val == 0xFFFFFFFF)
-		{
-			ByteReader reader = { .bytes = extra_field };
-			while (reader.available()! >= 4)
-			{
-				ushort id = io::read_le_ushort(&reader)!;
-				ushort size = io::read_le_ushort(&reader)!;
-
-				if (id == ZIP64_EXTRA_ID)
-				{
-					int remaining = size;
-					if (cdh.uncompressed_size.val == 0xFFFFFFFF && remaining >= 8)
-					{
-						uncompressed_size = io::read_le_long(&reader)!;
-						remaining -= 8;
-					}
-					if (cdh.compressed_size.val == 0xFFFFFFFF && remaining >= 8)
-					{
-						compressed_size = io::read_le_long(&reader)!;
-						remaining -= 8;
-					}
-					if (cdh.relative_offset.val == 0xFFFFFFFF && remaining >= 8)
-					{
-						offset = io::read_le_long(&reader)!;
-						remaining -= 8;
-					}
-					break;
-				}
-				reader.seek(size, FROM_CURSOR)!;
-			}
-		}
-		if (extra_field.len > 0) alloc::free(allocator, extra_field);
-
-		bool is_directory = name.ends_with("/") || name.ends_with("\\");
-		if (!is_directory)
-		{
-			ushort host_system = cdh.version_made_by.val >> 8;
-			if (host_system == 0 || host_system == 10) // MS-DOS or NTFS
-			{
-				if ((cdh.external_attr.val & 0x10) != 0) is_directory = true;
-			}
-			else if (host_system == 3) // Unix
-			{
-				if (((cdh.external_attr.val >> 16) & 0x4000) != 0) is_directory = true;
-			}
-		}
-
-		ZipEntry entry = {
-			.name = name,
-			.uncompressed_size = uncompressed_size,
-			.compressed_size = compressed_size,
-			.crc32 = cdh.crc32.val,
-			.offset = offset,
-			.method = cdh.method,
-			.last_mod_time = cdh.last_mod_time.val,
-			.last_mod_date = cdh.last_mod_date.val,
-			.is_directory = is_directory,
-			.is_encrypted = (cdh.flags.val & 1) != 0
-		};
-
-		archive.entries.push(entry);
+		archive.entries.push(_parse_zip_cd_entry(archive.file, allocator))!;
 	}
 
 	return archive;
@@ -291,7 +159,8 @@ fn ZipArchive? open(Allocator allocator, String path, String mode = "r")
 fn ZipArchive? recover(Allocator allocator, String path)
 {
 	File f = file::open(path, "rb")!;
-	defer catch (void)f.close();
+	bool owned = false;
+	defer catch if (!owned) (void)f.close();
 
 	ZipArchive archive = {
 		.allocator = allocator,
@@ -300,49 +169,68 @@ fn ZipArchive? recover(Allocator allocator, String path)
 		.mode = "r".copy(allocator)
 	};
 	archive.entries.init(allocator);
+	owned = true;
 	defer catch (void)archive.close();
 
 	char[4] sig_buf;
 	while (true)
 	{
-		long offset = archive.file.cursor()!!;
-		sz n = archive.file.read(sig_buf[..])!;
-		if (n < 4) break;
+		long offset = archive.file.cursor()!;
+		if (io::read_buffer(archive.file, &sig_buf)! < 4) break;
 
 		if (bitorder::read(sig_buf, UIntLE) != ZIP_LFH_SIG)
 		{
-			archive.file.seek(-3, FROM_CURSOR)!!;
+			archive.file.seek(-3, FROM_CURSOR)!;
 			continue;
 		}
 
 		ZipLFH lfh;
-		if (archive.file.read(((char*)&lfh.version_needed)[:ZipLFH::size - 4])! != ZipLFH::size - 4) break;
+		if (io::read_buffer(archive.file, ((char*)&lfh.version_needed)[:ZipLFH::size - 4])! != ZipLFH::size - 4) break;
 		lfh.signature.val = ZIP_LFH_SIG;
 
 		char[] raw_name = alloc::alloc_array(allocator, char, lfh.filename_len.val);
-		if (archive.file.read(raw_name)! != (sz)lfh.filename_len.val)
+		if (raw_name && io::read_buffer(archive.file, raw_name)! != raw_name.len)
 		{
 			alloc::free(allocator, raw_name);
 			break;
 		}
 
-		String name;
-		if ((lfh.flags.val & 0x0800) != 0 || is_valid_utf8(raw_name))
+		String name = _decode_filename(allocator, raw_name, (lfh.flags.val & 0x0800) != 0)!;
+
+		long uncompressed_size = lfh.uncompressed_size.val;
+		long compressed_size = lfh.compressed_size.val;
+		if (lfh.extra_field_len.val > 0 && (uncompressed_size == 0xFFFFFFFF || compressed_size == 0xFFFFFFFF))
 		{
-			name = (String)raw_name;
+			// ZIP64 local header: the real sizes are in the extra field.
+			char[] extra_field = alloc::alloc_array(allocator, char, lfh.extra_field_len.val);
+			defer alloc::free(allocator, extra_field);
+			if (io::read_buffer(archive.file, extra_field)! != extra_field.len)
+			{
+				alloc::free(allocator, name);
+				break;
+			}
+			ZipCDH sentinel = { .uncompressed_size.val = 0xFFFFFFFF, .compressed_size.val = 0xFFFFFFFF };
+			long ignored_offset;
+			if (catch _parse_zip64_extra(extra_field, &sentinel, &uncompressed_size, &compressed_size, &ignored_offset))
+			{
+				alloc::free(allocator, name);
+				break;
+			}
 		}
 		else
 		{
-			name = (String)codepage::decode(allocator, raw_name, CP437)!!;
-			alloc::free(allocator, raw_name.ptr);
+			archive.file.seek(lfh.extra_field_len.val, FROM_CURSOR)!;
 		}
 
-		archive.file.seek(lfh.extra_field_len.val, FROM_CURSOR)!!;
-
+		if (uncompressed_size < 0 || compressed_size < 0)
+		{
+			alloc::free(allocator, name);
+			break;
+		}
 		ZipEntry entry = {
 			.name = name,
-			.compressed_size = lfh.compressed_size.val,
-			.uncompressed_size = lfh.uncompressed_size.val,
+			.compressed_size = compressed_size,
+			.uncompressed_size = uncompressed_size,
 			.crc32 = lfh.crc32.val,
 			.offset = offset,
 			.method = lfh.method,
@@ -354,8 +242,7 @@ fn ZipArchive? recover(Allocator allocator, String path)
 
 		archive.entries.push(entry);
 
-		if (lfh.compressed_size.val > 0 && (ulong)lfh.compressed_size.val > (ulong)sz::max) return io::OVERFLOW~;
-		archive.file.seek(lfh.compressed_size.val, FROM_CURSOR)!!;
+		archive.file.seek(compressed_size, FROM_CURSOR)!;
 	}
 
 	if (archive.entries.len() == 0) return CORRUPTED_DATA~;
@@ -389,133 +276,23 @@ fn void? ZipArchive.close(&self)
 
 		for (sz i = 0; i < self.entries.len(); i++)
 		{
-			ZipEntry* entry = self.entries.get_ref(i);
-			ZipCDH cdh = {
-				.signature.val = ZIP_CDH_SIG,
-				.version_made_by.val = 45, // 4.5 for ZIP64
-				.version_needed.val = 45,
-				.method = entry.method,
-				.last_mod_time.val = entry.last_mod_time,
-				.last_mod_date.val = entry.last_mod_date,
-				.crc32.val = entry.crc32,
-				.filename_len.val = (ushort)entry.name.len,
-			};
-
-			bool is_zip64 = entry.uncompressed_size >= 0xFFFFFFFF || entry.compressed_size >= 0xFFFFFFFF || entry.offset >= 0xFFFFFFFF;
-
-			char[] extra_data;
-			if (is_zip64)
-			{
-				cdh.compressed_size.val = 0xFFFFFFFF;
-				cdh.uncompressed_size.val = 0xFFFFFFFF;
-				cdh.relative_offset.val = 0xFFFFFFFF;
-
-				// Header(4) + Uncomp(8) + Comp(8) + Offset(8)
-				ushort extra_size = 28;
-				extra_data = alloc::alloc_array(self.allocator, char, extra_size);
-				bitorder::write(ZIP64_EXTRA_ID, extra_data[:2], UShortLE);
-				bitorder::write((ushort)(extra_size - 4), extra_data[2:2], UShortLE);
-				bitorder::write(entry.uncompressed_size, extra_data[4:8], LongLE);
-				bitorder::write(entry.compressed_size, extra_data[12:8], LongLE);
-				bitorder::write(entry.offset, extra_data[20:8], LongLE);
-
-				cdh.extra_field_len.val = extra_size;
-			}
-			else
-			{
-				cdh.compressed_size.val = (uint)entry.compressed_size;
-				cdh.uncompressed_size.val = (uint)entry.uncompressed_size;
-				cdh.relative_offset.val = (uint)entry.offset;
-			}
-
-			// Set external attributes (MS-DOS compatibility).
-			// 0x10 is the DOS directory attribute.
-			cdh.external_attr.val = (uint)(entry.is_directory ? 0x10 : 0);
-
-			io::write_any(self.file, &cdh)!;
-			self.file.write(entry.name)!;
-			if (is_zip64)
-			{
-				self.file.write(extra_data)!;
-				alloc::free(self.allocator, extra_data);
-			}
-
-			long entry_record_size = (long)ZipCDH::size + entry.name.len + cdh.extra_field_len.val;
-			if (cd_size + entry_record_size <= 0) return io::OVERFLOW~;
-			cd_size += entry_record_size;
+			_write_cd_entry(self.file, self.allocator, self.entries.get_ref(i), &cd_size)!;
 		}
 
-		bool cd_zip64 = self.entries.len() >= 0xFFFF || cd_size >= 0xFFFFFFFF || cd_offset >= 0xFFFFFFFF;
-
-		if (cd_zip64)
-		{
-			long eocd64_offset = self.file.cursor()!;
-
-			Zip64EOCD eocd64 = {
-				.signature.val = ZIP64_EOCD_SIG,
-				.size.val = (ulong)(Zip64EOCD::size - 12),
-				.version_made.val = 45,
-				.version_needed.val = 45,
-				.count_this_disk.val = self.entries.len(),
-				.count_total.val = self.entries.len(),
-				.size_cd.val = cd_size,
-				.offset_cd.val = cd_offset,
-			};
-
-			io::write_any(self.file, &eocd64)!;
-
-			Zip64Locator locator = {
-				.signature.val = ZIP64_LOCATOR_SIG,
-				.disk_start.val = 0,
-				.offset_eocd.val = eocd64_offset,
-				.total_disks.val = 1,
-			};
-
-			io::write_any(self.file, &locator)!;
-		}
-
-		char[] encoded_comment;
-		if (self.comment.len > 0)
-		{
-			char[]? res = codepage::encode(self.allocator, self.comment, CodePage.CP437);
-			if (try res)
-			{
-				encoded_comment = res;
-				if (encoded_comment.len > 0xFFFF)
-				{
-					alloc::free(self.allocator, encoded_comment.ptr);
-					return INVALID_ARGUMENT~;
-				}
-			}
-		}
-		defer if (encoded_comment.ptr) alloc::free(self.allocator, encoded_comment);
-
-		ZipEOCD eocd = {
-			.signature.val = ZIP_EOCD_SIG,
-			.num_entries_this_disk.val = (ushort)(self.entries.len() >= 0xFFFF ? 0xFFFF : (ushort)self.entries.len()),
-			.num_entries.val = (ushort)(self.entries.len() >= 0xFFFF ? 0xFFFF : (ushort)self.entries.len()),
-			.cd_size.val = (uint)(cd_size >= 0xFFFFFFFF ? 0xFFFFFFFF : (uint)cd_size),
-			.cd_offset.val = (uint)(cd_offset >= 0xFFFFFFFF ? 0xFFFFFFFF : (uint)cd_offset),
-			.comment_len.val = (ushort)encoded_comment.len,
-		};
-
-		io::write_any(self.file, &eocd)!;
-
-		if (encoded_comment.len > 0)
-		{
-			self.file.write(encoded_comment)!;
-		}
+		_write_eocd_records(self.file, self.allocator, self.entries.len(), cd_size, cd_offset, self.comment)!;
 	}
 }
 
 <*
  Extracts the entire archive to the specified directory.
+ Like unzip, it stops with OVERLAPPING_ENTRIES when an entry reuses data of another entry.
  @param output_dir : `The directory to extract to.`
  @param password : `The password if a file is encrypted.`
 *>
 fn void? ZipArchive.extract(&self, String output_dir, String password = "") => @pool()
 {
 	Path dir = path::tnew(output_dir)!;
+	List{ZipSpan} read_spans;
 	for (sz i = 0; i < self.count(); i++)
 	{
 		ZipEntry entry = self.stat_at(i) ?? ENTRY_NOT_FOUND~!;
@@ -540,12 +317,44 @@ fn void? ZipArchive.extract(&self, String output_dir, String password = "") => @
 
 		ZipEntryReader reader = self.open_reader(entry.name, password)!;
 		defer (void)reader.close();
+		long data_start = reader.adapter.start_offset;
+		// Like unzip, refuse entries that start inside data that was already extracted (overlapping entries zip bomb).
+		sz index = sort::binarysearch(&read_spans, (ZipSpan){ data_start, data_start }, fn int(ZipSpan s, ZipSpan pos) => s.y <= pos.x ? -1 : (int)(s.x > pos.x));
+		long next_start = index < read_spans.len() ? read_spans[index].x : long::max;
+		if (next_start <= data_start) return OVERLAPPING_ENTRIES~;
 
 		File f = file::open(out_file, "wb")!;
-		defer (void)f.close();
+		bool closed = false;
+		defer
+		{
+			if (!closed) (void)f.close();
+		}
 		char[65536] buffer;
-		io::copy_to(&reader, &f, &buffer)!;
-		file::set_modified_time(out_file, (Time_t)entry.time().to_seconds())!;
+		Crc32 crc;
+		crc.init();
+		while (sz n = reader.read(&buffer)!)
+		{
+			crc.update(buffer[:n]);
+			if (f.write(buffer[:n])! != n) return IO_ERROR~;
+		}
+		long data_end = data_start + reader.adapter.pos;
+		if (reader.inflater) data_end -= reader.inflater.copy_unused_input(&buffer);
+		// The whole ciphertext of an AE entry is read to check its HMAC.
+		if (reader.adapter.aex) data_end = data_start + reader.adapter.size;
+		if (next_start < data_end) return OVERLAPPING_ENTRIES~;
+		read_spans.insert_at(index, { data_start, data_end });
+		// Close before setting the time, flushing the buffered data would change it again.
+		closed = true;
+		f.close()!;
+
+		// AE-2 entries carry no CRC.
+		if (reader.adapter.aex != 2 && ~crc.result != entry.crc32)
+		{
+			(void)file::delete(out_file);
+			return CORRUPTED_DATA~;
+		}
+		// Not being able to restore the time is not worth failing the extraction.
+		(void)file::set_modified_time(out_file, (Time_t)entry.time().to_seconds());
 	}
 
 	// Set directory timestamps (reverse order for subdirectories)
@@ -556,7 +365,7 @@ fn void? ZipArchive.extract(&self, String output_dir, String password = "") => @
 		if (!entry.is_directory) continue;
 		if (try out_file = dir.tappend(entry.name))
 		{
-			file::set_modified_time(out_file, (Time_t)entry.time().to_seconds())!;
+			(void)file::set_modified_time(out_file, (Time_t)entry.time().to_seconds());
 		}
 	}
 }
@@ -639,10 +448,12 @@ fn void? ZipArchive.add_directory(&self, String dirname)
  @param filename : `The name of the file to create.`
  @param data : `The data to write.`
  @param method : `Compression method.`
+ @param level : `Deflate level, deflate::MIN_LEVEL (fastest) to deflate::MAX_LEVEL (smallest). Ignored for STORE.`
+ @require method != DEFLATE || (level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL)
 *>
-fn void? ZipArchive.write_file(&self, String filename, char[] data, ZipMethod method = DEFLATE)
+fn void? ZipArchive.write_file(&self, String filename, char[] data, ZipMethod method = DEFLATE, int level = deflate::DEFAULT_LEVEL)
 {
-	ZipEntryWriter writer = self.open_writer(filename, method)!;
+	ZipEntryWriter writer = self.open_writer(filename, method, level)!;
 
 	writer.write(data)!;
 	writer.close()!;
@@ -664,7 +475,6 @@ fn sz? ZipEntryReader.read(&self, char[] buffer) @dynamic
 	if (self.method == STORE)
 	{
 		sz n = self.adapter.read(buffer)!;
-		if (n == 0) return io::EOF~;
 		self.pos += n;
 		return n;
 	}
@@ -678,7 +488,6 @@ fn sz? ZipEntryReader.read(&self, char[] buffer) @dynamic
 		}
 
 		sz n = self.inflater.read(buffer)!;
-		if (n == 0) return io::EOF~;
 		self.pos += n;
 		return n;
 	}
@@ -700,10 +509,7 @@ fn void? ZipEntryReader.close(&self) @dynamic
 
 fn char? ZipEntryReader.read_byte(&self) @dynamic
 {
-	char[1] b;
-	sz n = self.read(&b)!;
-	if (n == 0) return io::EOF~;
-	return b[0];
+	return io::read_byte_using_read(self);
 }
 
 fn long ZipEntryReader.len(&self) @dynamic
@@ -723,7 +529,8 @@ fn long? ZipEntryReader.cursor(&self) @dynamic
 
 fn void? ZipEntryReader.seek(&self, long offset, SeekOrigin seek = FROM_START) @dynamic
 {
-	if (self.method == DEFLATE) return io::UNSUPPORTED_OPERATION~;
+	// Deflated data cannot be seeked and the AES counter cannot be repositioned.
+	if (self.method == DEFLATE || self.adapter.aex) return io::UNSUPPORTED_OPERATION~;
 
 	long new_pos = self.pos;
 	switch (seek)
@@ -736,6 +543,7 @@ fn void? ZipEntryReader.seek(&self, long offset, SeekOrigin seek = FROM_START) @
 		case FROM_END:
 			new_pos = self.size + offset;
 	}
+	if (new_pos < 0) return io::INVALID_ARGUMENT~;
 	if (new_pos > self.size) new_pos = self.size;
 	self.pos = new_pos;
 	self.adapter.pos = new_pos;
@@ -754,107 +562,27 @@ fn ZipEntryReader? ZipArchive.open_reader(&self, String filename, String passwor
 
 
 	self.file.flush()!;
-	if (entry.offset > sz::max) return io::OVERFLOW~;
 	self.file.seek(entry.offset)!;
 	ZipLFH lfh;
-	io::read_any(self.file, &lfh)!;
+	if (catch io::read_any(self.file, &lfh)) return CORRUPTED_DATA~;
 	if (lfh.signature.val != ZIP_LFH_SIG) return CORRUPTED_DATA~;
 
 	ZipEntryReader reader;
 
 	reader.adapter.archive = self;
 	long start_offset = entry.offset + ZipLFH::size + lfh.filename_len.val + lfh.extra_field_len.val;
-	if (start_offset > sz::max) return io::OVERFLOW~;
 	reader.adapter.start_offset = start_offset;
-	// For STORE: adapter.size is uncompressed size.
-	// For DEFLATE: adapter.size is compressed size.
-	reader.adapter.size = entry.method == STORE
-		? entry.uncompressed_size
-		: entry.compressed_size;
+	reader.adapter.size = entry.compressed_size;
 	reader.size = entry.uncompressed_size;
 	reader.method = entry.method;
 
 	// AE-X decryption.
 	if (entry.is_encrypted)
 	{
-		if (entry.method != AEX) return ENCRYPTED_FILE~;
-		if (!password.len) return PASSWORD_NEEDED~;
-
-		char aex_strength;
-		ushort aex_method;
-		ushort aex_version;
-
-		self.file.seek(lfh.filename_len.val, FROM_CURSOR)!;
-		long end = self.file.cursor()! + lfh.extra_field_len.val;
-		while (self.file.cursor()! < end)
-		{
-			ushort id = io::read_le_ushort(self.file)!;
-			ushort size = io::read_le_ushort(self.file)!;
-
-			if (id == AEX_EXTRA_ID)
-			{
-				aex_version = io::read_le_ushort(self.file)!;
-				io::read_le_ushort(self.file)!;
-				aex_strength = self.file.read_byte()!;
-				aex_method = io::read_le_ushort(self.file)!;
-				continue;
-			}
-			self.file.seek(size, FROM_CURSOR)!;
-		}
-		if (!aex_version) return CORRUPTED_DATA~;
-
-		AesType aes_type;
-		sz key_len;
-		switch (aex_strength)
-		{
-			case 1: key_len = 16; aes_type = AES128;
-			case 2: key_len = 24; aes_type = AES192;
-			case 3: key_len = 32; aes_type = AES256;
-			default: return CORRUPTED_DATA~;
-		}
-		sz salt_len = key_len / 2;
-
-		@pool()
-		{
-			char[] buf = mem::temp_array(char, salt_len + 2);
-			self.file.read(buf)!;
-
-			if (buf.len < salt_len + 2) return CORRUPTED_DATA~;
-
-			char[] salt        = buf[0:salt_len];
-			char[] pv_stored   = buf[salt_len:2];
-
-			sz cipher_len = (sz)entry.compressed_size - salt_len - 2 - 10;
-			if (cipher_len < 0) return CORRUPTED_DATA~;
-
-			char[] cipher = mem::temp_array(char, cipher_len);
-			self.file.read(cipher)!;
-
-			char[] hmac_stored = mem::temp_array(char, 10);
-			self.file.read(hmac_stored)!;
-
-			sz dk_len = key_len * 2 + 2;
-			char[] dk = mem::temp_array(char, dk_len);
-			sha1::pbkdf2(password, salt, 1000, dk);
-
-			char[] aes_key = dk[0:key_len ];
-			char[] mac_key = dk[key_len:key_len];
-			char[] pv_derived = dk[key_len*2:2];
-
-			if (pv_stored != pv_derived) return PASSWORD_MISMATCH~;
-
-			char[*] hmac_calc = sha1::hmac(mac_key, cipher);
-			if (hmac_stored[:10] != hmac_calc[:10]) return CORRUPTED_DATA~;
-
-			char[16] iv = { [0] = 1 };
-			reader.adapter.aes.init(aes_type, aes_key, iv[..], CTR_LE);
-		};
-
-		reader.adapter.aex = aex_version;
-		reader.adapter.start_offset += (long)salt_len + 2;
-		reader.adapter.size = entry.compressed_size - salt_len - 2 - 10;
-		reader.method = (ZipMethod)aex_method;
+		_init_aex_reader(self.file, &entry, &lfh, password, &reader)!;
 	}
+	// Like unzip, trust the compressed size of a STORE entry over its uncompressed size.
+	if (reader.method == STORE) reader.size = reader.adapter.size;
 
 	return reader;
 }
@@ -913,7 +641,6 @@ fn void? ZipEntryWriter.close(&self) @dynamic
 
 	long end_pos = self.archive.file.cursor()!;
 
-	if (self.lfh_offset > (long)sz::max) return io::OVERFLOW~;
 	self.archive.file.seek(self.lfh_offset)!;
 	io::write_any(self.archive.file, &self.lfh)!;
 
@@ -926,9 +653,11 @@ fn void? ZipEntryWriter.close(&self) @dynamic
  Opens a writer for a new entry.
  @param filename : `The name of the file to create in the archive.`
  @param method : `Compression method.`
+ @param level : `Deflate level, deflate::MIN_LEVEL (fastest) to deflate::MAX_LEVEL (smallest). Ignored for STORE.`
  @return `A writer for the new entry.`
+ @require method != DEFLATE || (level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL)
 *>
-fn ZipEntryWriter? ZipArchive.open_writer(&self, String filename, ZipMethod method = DEFLATE)
+fn ZipEntryWriter? ZipArchive.open_writer(&self, String filename, ZipMethod method = DEFLATE, int level = deflate::DEFAULT_LEVEL)
 {
 	if (!self.mode.starts_with("w")) return IO_ERROR~;
 
@@ -961,7 +690,7 @@ fn ZipEntryWriter? ZipArchive.open_writer(&self, String filename, ZipMethod meth
 
 	if (method == DEFLATE)
 	{
-		writer.deflater.init(self.allocator, self.file);
+		writer.deflater.init(self.allocator, self.file, level);
 		writer.use_deflater = true;
 	}
 
@@ -986,17 +715,15 @@ struct ArchiveStreamAdapter (InStream) @private
 
 fn sz? ArchiveStreamAdapter.read(&self, char[] buffer) @dynamic
 {
-	if (self.pos >= self.size) return 0;
+	if (self.pos >= self.size || !buffer.len) return 0;
 
 	sz to_read = (sz)math::min((long)buffer.len, self.size - self.pos);
-	if (to_read == 0) return 0;
 
 	long abs_pos = self.start_offset + self.pos;
-	if (abs_pos > sz::max) return io::OVERFLOW~;
 
 	// Note: ZipArchive shared file handle access is not thread-safe.
 	self.archive.file.seek(abs_pos)!;
-	sz n = self.archive.file.read(buffer[:to_read])!;
+	sz n = io::read_buffer(self.archive.file, buffer[:to_read])!;
 	if (self.aex) self.aes.decrypt_buffer(buffer[:n], buffer[:n]);
 	self.pos += n;
 	return n;
@@ -1004,13 +731,7 @@ fn sz? ArchiveStreamAdapter.read(&self, char[] buffer) @dynamic
 
 fn char? ArchiveStreamAdapter.read_byte(&self) @dynamic
 {
-	char[1] b;
-	if (try n = self.read(b[..]))
-	{
-		if (n == 0) return io::EOF~;
-		return b[0];
-	}
-	return io::EOF~;
+	return io::read_byte_using_read(self);
 }
 
 struct ZipLFH @packed @private
@@ -1224,4 +945,373 @@ fn bool is_valid_utf8(char[] bytes) @private
 		}
 	}
 	return true;
+}
+
+fn bool? _find_eocd(File* f, long file_size, ZipEOCD* eocd, long* eocd_pos) @local
+{
+	long search_start = file_size > ZipEOCD::size + 65535LL ? file_size - (ZipEOCD::size + 65535LL) : 0;
+	for (long pos = file_size - ZipEOCD::size; pos >= search_start; pos--)
+	{
+		f.seek(pos)!;
+		UIntLE sig;
+		if (io::read_any(f, &sig)! != 4) break;
+
+		if (sig.val == ZIP_EOCD_SIG)
+		{
+			f.seek(pos)!;
+			if (io::read_any(f, eocd)! == ZipEOCD::size)
+			{
+				// Data after the comment (padding, signatures, ...) is tolerated like unzip does.
+				long expected_end = pos + ZipEOCD::size + eocd.comment_len.val;
+				if (expected_end <= file_size)
+				{
+					*eocd_pos = pos;
+					return true;
+				}
+			}
+		}
+		if (pos == 0) break;
+	}
+	return false;
+}
+
+alias ZipSpan @local = long[<2>];
+
+<*
+ Looks for the ZIP64 end of central directory record that precedes the end of central directory record.
+ Returns false if there is none. Updates `cd_offset` and `num_entries` when found.
+*>
+fn bool? _read_zip64_cd(File* f, long eocd_pos, long* cd_offset, long* num_entries) @local
+{
+	long locator_pos = eocd_pos - Zip64Locator::size;
+	if (locator_pos < 0) return false;
+
+	f.seek(locator_pos)!;
+	Zip64Locator locator;
+	if (io::read_any(f, &locator)! != Zip64Locator::size) return false;
+	if (locator.signature.val != ZIP64_LOCATOR_SIG) return false;
+
+	// The ZIP64 record comes before the locator.
+	long record_pos = locator.offset_eocd.val;
+	if (record_pos < 0 || record_pos > locator_pos - Zip64EOCD::size) return CORRUPTED_DATA~;
+	f.seek(record_pos)!;
+	Zip64EOCD eocd64;
+	if (catch io::read_any(f, &eocd64)) return CORRUPTED_DATA~;
+	if (eocd64.signature.val != ZIP64_EOCD_SIG) return CORRUPTED_DATA~;
+
+	*cd_offset = eocd64.offset_cd.val;
+	*num_entries = eocd64.count_total.val;
+	return true;
+}
+
+fn String? _decode_filename(Allocator allocator, char[] raw_name, bool is_utf8) @local
+{
+	if (is_utf8 || is_valid_utf8(raw_name))
+	{
+		return (String)raw_name;
+	}
+	String name = (String)codepage::decode(allocator, raw_name, CP437)!!;
+	alloc::free(allocator, raw_name.ptr);
+	return name;
+}
+
+fn void? _parse_zip64_extra(char[] extra_field, ZipCDH* cdh, long* uncompressed_size, long* compressed_size, long* offset) @local
+{
+	ByteReader reader = { .bytes = extra_field };
+	while (reader.available()! >= 4)
+	{
+		ushort id = io::read_le_ushort(&reader)!;
+		ushort size = io::read_le_ushort(&reader)!;
+
+		if (id == ZIP64_EXTRA_ID)
+		{
+			int remaining = size;
+			if (cdh.uncompressed_size.val == 0xFFFFFFFF && remaining >= 8)
+			{
+				*uncompressed_size = io::read_le_long(&reader)!;
+				remaining -= 8;
+			}
+			if (cdh.compressed_size.val == 0xFFFFFFFF && remaining >= 8)
+			{
+				*compressed_size = io::read_le_long(&reader)!;
+				remaining -= 8;
+			}
+			if (cdh.relative_offset.val == 0xFFFFFFFF && remaining >= 8)
+			{
+				*offset = io::read_le_long(&reader)!;
+				remaining -= 8;
+			}
+			break;
+		}
+		reader.seek(size, FROM_CURSOR)!;
+	}
+}
+
+fn bool _is_directory_entry(String name, ushort version_made_by, uint external_attr) @local
+{
+	if (name.ends_with("/") || name.ends_with("\\")) return true;
+	ushort host_system = version_made_by >> 8;
+	if (host_system == 0 || host_system == 10) // MS-DOS or NTFS
+	{
+		if ((external_attr & 0x10) != 0) return true;
+	}
+	else if (host_system == 3) // Unix
+	{
+		if (((external_attr >> 16) & 0x4000) != 0) return true;
+	}
+	return false;
+}
+
+fn ZipEntry? _parse_zip_cd_entry(File* f, Allocator allocator) @local
+{
+	ZipCDH cdh;
+	if (io::read_any(f, &cdh)! != ZipCDH::size) return CORRUPTED_DATA~;
+	if (cdh.signature.val != ZIP_CDH_SIG) return CORRUPTED_DATA~;
+
+	char[] raw_name = alloc::alloc_array(allocator, char, cdh.filename_len.val);
+	defer catch alloc::free(allocator, raw_name);
+	if (raw_name.len && io::read_buffer(f, raw_name)! != (sz)cdh.filename_len.val) return CORRUPTED_DATA~;
+
+	String name = _decode_filename(allocator, raw_name, (cdh.flags.val & 0x0800) != 0)!;
+	raw_name = {};
+	defer catch alloc::free(allocator, name);
+
+	char[] extra_field;
+	if (cdh.extra_field_len.val > 0)
+	{
+		extra_field = alloc::alloc_array(allocator, char, cdh.extra_field_len.val);
+		defer catch alloc::free(allocator, extra_field);
+		io::read_all(f, extra_field)!;
+	}
+	defer alloc::free(allocator, extra_field);
+
+	f.seek(cdh.comment_len.val, FROM_CURSOR)!;
+
+	long uncompressed_size = cdh.uncompressed_size.val;
+	long compressed_size = cdh.compressed_size.val;
+	long offset = cdh.relative_offset.val;
+
+	if (cdh.uncompressed_size.val == 0xFFFFFFFF || cdh.compressed_size.val == 0xFFFFFFFF || cdh.relative_offset.val == 0xFFFFFFFF)
+	{
+		_parse_zip64_extra(extra_field, &cdh, &uncompressed_size, &compressed_size, &offset)!;
+	}
+
+	if (uncompressed_size < 0 || compressed_size < 0) return CORRUPTED_DATA~;
+
+	return {
+		.name = name,
+		.uncompressed_size = uncompressed_size,
+		.compressed_size = compressed_size,
+		.crc32 = cdh.crc32.val,
+		.offset = offset,
+		.method = cdh.method,
+		.last_mod_time = cdh.last_mod_time.val,
+		.last_mod_date = cdh.last_mod_date.val,
+		.is_directory = _is_directory_entry(name, cdh.version_made_by.val, cdh.external_attr.val),
+		.is_encrypted = (cdh.flags.val & 1) != 0
+	};
+}
+
+fn void? _write_cd_entry(File* f, Allocator allocator, ZipEntry* entry, long* cd_size) @local
+{
+	ZipCDH cdh = {
+		.signature.val = ZIP_CDH_SIG,
+		.version_made_by.val = 45, // 4.5 for ZIP64
+		.version_needed.val = 45,
+		.flags.val = 0x0800, // UTF-8 flag, same as the local header
+		.method = entry.method,
+		.last_mod_time.val = entry.last_mod_time,
+		.last_mod_date.val = entry.last_mod_date,
+		.crc32.val = entry.crc32,
+		.filename_len.val = (ushort)entry.name.len,
+	};
+
+	bool is_zip64 = entry.uncompressed_size >= 0xFFFFFFFF || entry.compressed_size >= 0xFFFFFFFF || entry.offset >= 0xFFFFFFFF;
+
+	char[] extra_data;
+	if (is_zip64)
+	{
+		cdh.compressed_size.val = 0xFFFFFFFF;
+		cdh.uncompressed_size.val = 0xFFFFFFFF;
+		cdh.relative_offset.val = 0xFFFFFFFF;
+
+		// Header(4) + Uncomp(8) + Comp(8) + Offset(8)
+		ushort extra_size = 28;
+		extra_data = alloc::alloc_array(allocator, char, extra_size);
+		bitorder::write(ZIP64_EXTRA_ID, extra_data[:2], UShortLE);
+		bitorder::write((ushort)(extra_size - 4), extra_data[2:2], UShortLE);
+		bitorder::write(entry.uncompressed_size, extra_data[4:8], LongLE);
+		bitorder::write(entry.compressed_size, extra_data[12:8], LongLE);
+		bitorder::write(entry.offset, extra_data[20:8], LongLE);
+
+		cdh.extra_field_len.val = extra_size;
+	}
+	else
+	{
+		cdh.compressed_size.val = (uint)entry.compressed_size;
+		cdh.uncompressed_size.val = (uint)entry.uncompressed_size;
+		cdh.relative_offset.val = (uint)entry.offset;
+	}
+
+	// Set external attributes (MS-DOS compatibility).
+	// 0x10 is the DOS directory attribute.
+	cdh.external_attr.val = (uint)(entry.is_directory ? 0x10 : 0);
+
+	io::write_any(f, &cdh)!;
+	f.write(entry.name)!;
+	if (is_zip64)
+	{
+		f.write(extra_data)!;
+		alloc::free(allocator, extra_data);
+	}
+
+	long entry_record_size = (long)ZipCDH::size + entry.name.len + cdh.extra_field_len.val;
+	if (*cd_size + entry_record_size <= 0) return io::OVERFLOW~;
+	*cd_size += entry_record_size;
+}
+
+fn void? _write_eocd_records(File* f, Allocator allocator, sz num_entries, long cd_size, long cd_offset, String comment) @local
+{
+	bool cd_zip64 = num_entries >= 0xFFFF || cd_size >= 0xFFFFFFFF || cd_offset >= 0xFFFFFFFF;
+
+	if (cd_zip64)
+	{
+		long eocd64_offset = f.cursor()!;
+
+		Zip64EOCD eocd64 = {
+			.signature.val = ZIP64_EOCD_SIG,
+			.size.val = (ulong)(Zip64EOCD::size - 12),
+			.version_made.val = 45,
+			.version_needed.val = 45,
+			.count_this_disk.val = num_entries,
+			.count_total.val = num_entries,
+			.size_cd.val = cd_size,
+			.offset_cd.val = cd_offset,
+		};
+
+		io::write_any(f, &eocd64)!;
+
+		Zip64Locator locator = {
+			.signature.val = ZIP64_LOCATOR_SIG,
+			.disk_start.val = 0,
+			.offset_eocd.val = eocd64_offset,
+			.total_disks.val = 1,
+		};
+
+		io::write_any(f, &locator)!;
+	}
+
+	char[] encoded_comment;
+	if (comment.len > 0)
+	{
+		char[]? res = codepage::encode(allocator, comment, CodePage.CP437);
+		if (try res)
+		{
+			encoded_comment = res;
+			if (encoded_comment.len > 0xFFFF)
+			{
+				alloc::free(allocator, encoded_comment.ptr);
+				return INVALID_ARGUMENT~;
+			}
+		}
+	}
+	defer if (encoded_comment.ptr) alloc::free(allocator, encoded_comment);
+
+	ZipEOCD eocd = {
+		.signature.val = ZIP_EOCD_SIG,
+		.num_entries_this_disk.val = (ushort)(num_entries >= 0xFFFF ? 0xFFFF : (ushort)num_entries),
+		.num_entries.val = (ushort)(num_entries >= 0xFFFF ? 0xFFFF : (ushort)num_entries),
+		.cd_size.val = (uint)(cd_size >= 0xFFFFFFFF ? 0xFFFFFFFF : (uint)cd_size),
+		.cd_offset.val = (uint)(cd_offset >= 0xFFFFFFFF ? 0xFFFFFFFF : (uint)cd_offset),
+		.comment_len.val = (ushort)encoded_comment.len,
+	};
+
+	io::write_any(f, &eocd)!;
+
+	if (encoded_comment.len > 0)
+	{
+		f.write(encoded_comment)!;
+	}
+}
+fn void? _init_aex_reader(File* f, ZipEntry* entry, ZipLFH* lfh, String password, ZipEntryReader* reader) @local
+{
+	if (entry.method != AEX) return ENCRYPTED_FILE~;
+	if (!password.len) return PASSWORD_NEEDED~;
+
+	char aex_strength;
+	ushort aex_method;
+	ushort aex_version;
+
+	f.seek(lfh.filename_len.val, FROM_CURSOR)!;
+	long end = f.cursor()! + lfh.extra_field_len.val;
+	while (f.cursor()! < end)
+	{
+		ushort id = io::read_le_ushort(f)!;
+		ushort size = io::read_le_ushort(f)!;
+
+		if (id == AEX_EXTRA_ID)
+		{
+			aex_version = io::read_le_ushort(f)!;
+			io::read_le_ushort(f)!;
+			aex_strength = f.read_byte()!;
+			aex_method = io::read_le_ushort(f)!;
+			continue;
+		}
+		f.seek(size, FROM_CURSOR)!;
+	}
+	if (!aex_version) return CORRUPTED_DATA~;
+
+	AesType aes_type;
+	sz key_len;
+	switch (aex_strength)
+	{
+		case 1: key_len = 16; aes_type = AES128;
+		case 2: key_len = 24; aes_type = AES192;
+		case 3: key_len = 32; aes_type = AES256;
+		default: return CORRUPTED_DATA~;
+	}
+	sz salt_len = key_len / 2;
+
+	@pool()
+	{
+		char[] buf = mem::temp_array(char, salt_len + 2);
+		buf = io::read_buffer_to_end(f, buf)!;
+
+		if (buf.len < salt_len + 2) return CORRUPTED_DATA~;
+
+		char[] salt        = buf[0:salt_len];
+		char[] pv_stored   = buf[salt_len:2];
+
+		long cipher_len = entry.compressed_size - salt_len - 2L - 10L;
+		if (cipher_len < 0 || cipher_len > sz::max) return CORRUPTED_DATA~;
+
+		char[] cipher = alloc::alloc_array_try(tmem, char, (sz)cipher_len)!;
+		cipher = io::read_buffer_to_end(f, cipher)!;
+		if (cipher.len != cipher_len) return CORRUPTED_DATA~;
+
+		char[] hmac_stored = mem::temp_array(char, 10);
+		hmac_stored = io::read_buffer_to_end(f, hmac_stored)!;
+		if (hmac_stored.len != 10) return CORRUPTED_DATA~;
+
+		sz dk_len = key_len * 2 + 2;
+		char[] dk = mem::temp_array(char, dk_len);
+		sha1::pbkdf2(password, salt, 1000, dk);
+
+		char[] aes_key = dk[0:key_len];
+		char[] mac_key = dk[key_len:key_len];
+		char[] pv_derived = dk[key_len * 2:2];
+
+		if (pv_stored != pv_derived) return PASSWORD_MISMATCH~;
+
+		char[*] hmac_calc = sha1::hmac(mac_key, cipher);
+		if (hmac_stored[:10] != hmac_calc[:10]) return CORRUPTED_DATA~;
+
+		char[16] iv = { [0] = 1 };
+		reader.adapter.aes.init(aes_type, aes_key, iv[..], CTR_LE);
+	};
+
+	reader.adapter.aex = aex_version;
+	reader.adapter.start_offset += (long)salt_len + 2;
+	reader.adapter.size = entry.compressed_size - salt_len - 2 - 10;
+	reader.method = (ZipMethod)aex_method;
 }

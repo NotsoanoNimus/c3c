@@ -7,13 +7,14 @@
 static unsigned id_counter = 0;
 
 static inline LLVMMetadataRef llvm_get_debug_type_internal(GenContext *c, Type *type, LLVMMetadataRef scope);
-static inline LLVMMetadataRef llvm_get_debug_member(GenContext *c, Type *type, const char *name, unsigned offset, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags);
-static inline LLVMMetadataRef llvm_get_debug_struct(GenContext *c, Type *type, const char *external_name, LLVMMetadataRef *elements, unsigned element_count, SourceLocId
+static inline LLVMMetadataRef llvm_get_debug_member(GenContext *c, Type *type, const char *name, int offset, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags);
+static inline LLVMMetadataRef llvm_get_debug_struct(GenContext *c, Type *type, const char *external_name, LLVMMetadataRef *elements, int element_count, SourceLocId
                                                     loc, LLVMMetadataRef scope, LLVMDIFlags flags);
 static LLVMMetadataRef llvm_debug_forward_comp(GenContext *c, Type *type, const char *external_name, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags);
 static LLVMMetadataRef llvm_debug_simple_type(GenContext *context, Type *type, int dwarf_code);
 static LLVMMetadataRef llvm_debug_func_type(GenContext *c, Type *type);
 static LLVMMetadataRef llvm_debug_structlike_type(GenContext *c, Type *type, LLVMMetadataRef scope);
+static LLVMMetadataRef llvm_debug_decl_scope(GenContext *c, Decl *decl, LLVMMetadataRef scope);
 static LLVMMetadataRef llvm_debug_pointer_type(GenContext *c, Type *type);
 static LLVMMetadataRef llvm_debug_vector_type(GenContext *c, Type *type);
 static LLVMMetadataRef llvm_debug_typedef_type(GenContext *c, Type *type);
@@ -52,7 +53,7 @@ INLINE LLVMMetadataRef llvm_create_debug_location_with_inline(GenContext *c, uns
 	return LLVMDIBuilderCreateDebugLocation(c->context, row, col,
 	                                 scope, c->debug.block_stack->inline_loc ? c->debug.block_stack->inline_loc : NULL);
 }
-static inline LLVMMetadataRef llvm_get_debug_struct(GenContext *c, Type *type, const char *external_name, LLVMMetadataRef *elements, unsigned element_count, SourceLocId
+static inline LLVMMetadataRef llvm_get_debug_struct(GenContext *c, Type *type, const char *external_name, LLVMMetadataRef *elements, int element_count, SourceLocId
                                                     loc, LLVMMetadataRef scope, LLVMDIFlags flags)
 {
 	LLVMMetadataRef file = NULL;
@@ -68,22 +69,20 @@ static inline LLVMMetadataRef llvm_get_debug_struct(GenContext *c, Type *type, c
 														 type->name ? type->name : "", type->name ? strlen(type->name) : 0,
 														 file,
 														 row,
-														 type_size(type) * 8,
-														 (uint32_t)(type_abi_alignment(type) * 8),
+														 type_bit_size(type),
+														 (uint32_t)type_abi_alignment(type) * 8,
 														 flags,
 														 NULL, // Derived from
 														 elements, element_count,
 														 c->debug.runtime_version,
 														 NULL, // VTable
 														 external_name, external_name_len);
-	if (type->backend_debug_type)
-	{
-		LLVMMetadataReplaceAllUsesWith(type->backend_debug_type, real);
-	}
+	LLVMMetadataRef forward = llvm_get_cached_backend_debug_type(type);
+	if (forward) LLVMMetadataReplaceAllUsesWith(forward, real);
 	return real;
 }
 
-static inline LLVMMetadataRef llvm_get_debug_member(GenContext *c, Type *type, const char *name, unsigned offset, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags)
+static inline LLVMMetadataRef llvm_get_debug_member(GenContext *c, Type *type, const char *name, int offset, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags)
 {
 	ASSERT(name && scope);
 	return LLVMDIBuilderCreateMemberType(
@@ -92,9 +91,9 @@ static inline LLVMMetadataRef llvm_get_debug_member(GenContext *c, Type *type, c
 			name, strlen(name),
 			loc ? c->debug.file.debug_file : NULL,
 			sourceloc_row(loc),
-			type_size(type) * 8,
-			(uint32_t)(type_abi_alignment(type) * 8),
-			offset * 8, flags, llvm_get_debug_type_internal(c, type, scope));
+			type_bit_size(type),
+			(uint32_t)type_abi_alignment(type) * 8,
+			(uint64_t)offset * 8, flags, llvm_get_debug_type_internal(c, type, scope));
 }
 
 
@@ -117,10 +116,12 @@ void llvm_emit_debug_function(GenContext *c, Decl *decl)
 	ASSERT(c->debug.file.debug_file);
 	LLVMMetadataRef debug_type = llvm_get_debug_type(c, decl->type);
 	scratch_buffer_set_extern_decl_name(decl, true);
+	const char *linkage_name = scratch_buffer_to_string();
+	if (linkage_name[0] == '\x01') linkage_name++;
 	c->debug.function = LLVMDIBuilderCreateFunction(c->debug.builder,
 													c->debug.file.debug_file,
 													decl->name, strlen(decl->name),
-													scratch_buffer_to_string(), scratch_buffer.len,
+													linkage_name, strlen(linkage_name),
 													c->debug.file.debug_file,
 													row,
 													debug_type,
@@ -131,6 +132,18 @@ void llvm_emit_debug_function(GenContext *c, Decl *decl)
 													compiler.build.optlevel != OPTIMIZATION_NONE);
 	LLVMSetSubprogram(decl->backend_ref, c->debug.function);
 
+}
+
+void llvm_emit_debug_artificial_function(GenContext *c, LLVMValueRef function)
+{
+	size_t len;
+	const char *name = LLVMGetValueName2(function, &len);
+	LLVMMetadataRef file = c->debug.file.debug_file;
+	LLVMMetadataRef debug_type = LLVMDIBuilderCreateSubroutineType(c->debug.builder, file, NULL, 0, LLVMDIFlagZero);
+	c->debug.function = LLVMDIBuilderCreateFunction(c->debug.builder, file, name, len, name, len, file, 0, debug_type,
+	                                                false, true, 0, LLVMDIFlagArtificial | LLVMDIFlagNoReturn, // NOLINT
+	                                                compiler.build.optlevel != OPTIMIZATION_NONE);
+	LLVMSetSubprogram(function, c->debug.function);
 }
 
 static void llvm_emit_debug_value(GenContext *c, LLVMValueRef value, LLVMMetadataRef debug_val, unsigned row, unsigned col, LLVMMetadataRef scope)
@@ -171,7 +184,7 @@ void llvm_emit_debug_local_var(GenContext *c, Decl *decl)
 			llvm_get_debug_type(c, decl->type),
 			compiler.build.optlevel != OPTIMIZATION_NONE,
 			LLVMDIFlagZero,
-			decl->alignment * 8);
+			(uint32_t)decl->alignment * 8);
 	decl->var.backend_debug_ref = var;
 
 	ASSERT(!decl->is_value);
@@ -183,8 +196,9 @@ void llvm_emit_debug_local_var(GenContext *c, Decl *decl)
  * @param c
  * @param parameter
  * @param index
+ * @param scope
  */
-void llvm_emit_debug_parameter(GenContext *c, Decl *parameter, unsigned index)
+void llvm_emit_debug_parameter(GenContext *c, Decl *parameter, int index, LLVMMetadataRef scope)
 {
 	ASSERT(!llvm_is_global_eval(c));
 	const char *name = parameter->name ? parameter->name : ".anon";
@@ -194,7 +208,7 @@ void llvm_emit_debug_parameter(GenContext *c, Decl *parameter, unsigned index)
 
 	parameter->var.backend_debug_ref = LLVMDIBuilderCreateParameterVariable(
 			c->debug.builder,
-			c->debug.function,
+			scope,
 			name,
 			strlen(name),
 			index + 1,
@@ -205,11 +219,17 @@ void llvm_emit_debug_parameter(GenContext *c, Decl *parameter, unsigned index)
 			LLVMDIFlagZero);
 	if (parameter->is_value)
 	{
-		llvm_emit_debug_value(c, parameter->backend_value, parameter->var.backend_debug_ref, row, col, c->debug.function);
+		llvm_emit_debug_value(c, parameter->backend_value, parameter->var.backend_debug_ref, row, col, scope);
 		return;
 	}
-	llvm_emit_debug_declare(c, parameter->backend_ref, parameter->var.backend_debug_ref,
-	                        row, col, c->debug.function);
+	if (LLVMIsAArgument(parameter->backend_ref) && compiler.build.optlevel == OPTIMIZATION_NONE)
+	{
+		Type *type = type_lowering(parameter->type);
+		LLVMValueRef copy = llvm_emit_alloca(c, llvm_get_type(c, type), parameter->alignment, name);
+		llvm_emit_memcpy(c, copy, parameter->alignment, parameter->backend_ref, parameter->alignment, type_size(type));
+		parameter->backend_ref = copy;
+	}
+	llvm_emit_debug_declare(c, parameter->backend_ref, parameter->var.backend_debug_ref, row, col, scope);
 
 }
 
@@ -223,6 +243,11 @@ LLVMMetadataRef llvm_create_debug_location(GenContext *c, SourceLocId location)
 void llvm_emit_debug_location(GenContext *c, SourceLocId location)
 {
 	if (llvm_is_global_eval(c)) return;
+	if (c->debug.frozen_loc)
+	{
+		if (!LLVMGetCurrentDebugLocation2(c->builder)) LLVMSetCurrentDebugLocation2(c->builder, c->debug.frozen_loc);
+		return;
+	}
 	// Avoid re-emitting the same location.
 	LLVMMetadataRef oldloc = LLVMGetCurrentDebugLocation2(c->builder);
 	if (oldloc && c->last_emitted_loc == location) return;
@@ -234,29 +259,42 @@ void llvm_emit_debug_location(GenContext *c, SourceLocId location)
 
 static LLVMMetadataRef llvm_debug_forward_comp(GenContext *c, Type *type, const char *external_name, SourceLocId loc, LLVMMetadataRef scope, LLVMDIFlags flags)
 {
-	unsigned row = sourceloc_row_1(loc);
+	int row = sourceloc_row_1(loc);
 	return LLVMDIBuilderCreateReplaceableCompositeType(c->debug.builder, id_counter++,
 													   type->name, strlen(type->name),
 													   scope,
 													   c->debug.file.debug_file, row,
 													   c->debug.runtime_version,
-													   type_size(type) * 8,
-													   type_abi_alignment(type) * 8,
+													   type_bit_size(type),
+													   (uint32_t)type_abi_alignment(type) * 8,
 													   flags,
 													   "temp",
 													   4);
 
 }
 
-LLVMMetadataRef llvm_debug_create_macro(GenContext *c, Decl *macro)
+
+LLVMMetadataRef llvm_debug_create_macro(GenContext *c, Decl *macro, Expr *call_expr)
 {
 	const char *name = macro->name;
 	size_t namelen = strlen(name);
 	SourceLoc *location = sourceloc_safe(macro->loc);
 	LLVMMetadataRef file = llvm_get_debug_file(c, location->file_id);
-	LLVMMetadataRef macro_type = NULL;
+
+	LLVMMetadataRef params[MAX_PARAMS + 1];
+	int index = 0;
+	Type *expr_type = call_expr->type;
+	params[index++] = type_is_wildcard(expr_type) ? NULL : llvm_get_debug_type(c, expr_type);
+	FOREACH(Decl *, param, call_expr->macro_block.arguments)
+	{
+		if (param->var.kind != VARDECL_PARAM) continue;
+		Expr *expr = param->var.init_expr;
+		if (!expr || !expr->type) continue;
+		params[index++] = llvm_get_debug_type(c, expr->type);
+	}
+	LLVMMetadataRef macro_type = LLVMDIBuilderCreateSubroutineType(c->debug.builder, c->debug.file.debug_file, params, index, 0);
 	return LLVMDIBuilderCreateFunction(c->debug.builder, file, name, namelen, name, namelen,
-	                            file, location->row, macro_type, true, true, location->row, LLVMDIFlagZero, false);
+	                            file, location->row, macro_type, true, true, location->row, LLVMDIFlagPrototyped, false);
 }
 
 DebugScope llvm_debug_create_lexical_scope(GenContext *context, SourceLocId location)
@@ -278,8 +316,8 @@ DebugScope llvm_debug_create_lexical_scope(GenContext *context, SourceLocId loca
 	}
 
 	SourceLoc *loc = sourceloc_safe(location);
-	unsigned row = loc->row;
-	unsigned col = loc->col;
+	int row = loc->row;
+	int col = loc->col;
 	LLVMMetadataRef debug_file = context->debug.file.debug_file;
 	if (loc->file_id != context->debug.file.file_id)
 	{
@@ -294,42 +332,42 @@ DebugScope llvm_debug_create_lexical_scope(GenContext *context, SourceLocId loca
 
 static LLVMMetadataRef llvm_debug_typeid_type(GenContext *context, Type *type)
 {
-	return type->backend_debug_type = LLVMDIBuilderCreateBasicType(context->debug.builder,
-	                                                               "typeid",
-	                                                               strlen("typeid"),
-	                                                               type_bit_size(type_voidptr),
-	                                                               (LLVMDWARFTypeEncoding)DW_ATE_address,
-	                                                               LLVMDIFlagZero);
+	return llvm_set_backend_debug_type(type, LLVMDIBuilderCreateTypedef(context->debug.builder,
+	                                                               llvm_get_debug_type(context, type_voidptr),
+	                                                               "typeid", strlen("typeid"),
+	                                                               NULL, 0, NULL, 0));
 
 }
 static LLVMMetadataRef llvm_debug_simple_type(GenContext *context, Type *type, int dwarf_code)
 {
-	return type->backend_debug_type = LLVMDIBuilderCreateBasicType(context->debug.builder,
+	return llvm_set_backend_debug_type(type, LLVMDIBuilderCreateBasicType(context->debug.builder,
 																   type->name,
 																   strlen(type->name),
 																   type->builtin.bitsize,
 																   (LLVMDWARFTypeEncoding)dwarf_code,
-																   LLVMDIFlagZero);
+																   LLVMDIFlagZero));
 
 }
 
 static LLVMMetadataRef llvm_debug_pointer_type(GenContext *c, Type *type)
 {
 	LLVMMetadataRef inner = llvm_get_debug_type(c, type->pointer);
-	if (type->backend_debug_type) return type->backend_debug_type;
+	LLVMMetadataRef cached = llvm_get_cached_backend_debug_type(type);
+	if (cached) return cached;
 	return LLVMDIBuilderCreatePointerType(c->debug.builder,
 										  inner,
-										  type_size(type) * 8,
-										  type_abi_alignment(type) * 8, 0,
+										  type_bit_size(type),
+										  (uint32_t)type_abi_alignment(type) * 8, 0,
 										  "", 0);
 }
 
 static LLVMMetadataRef llvm_debug_enum_type(GenContext *c, Type *type, LLVMMetadataRef scope)
 {
 	Decl *decl = type->decl;
+	scope = llvm_debug_decl_scope(c, decl, scope);
 
 	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, "temp_enum", decl->loc, scope, LLVMDIFlagZero);
-	type->backend_debug_type = forward;
+	llvm_set_backend_debug_type(type, forward);
 
 	Type *enum_real_type = decl->enums.type_info->type->canonical;
 
@@ -351,7 +389,7 @@ static LLVMMetadataRef llvm_debug_enum_type(GenContext *c, Type *type, LLVMMetad
 	LLVMMetadataRef real = LLVMDIBuilderCreateEnumerationType(c->debug.builder,
 															  scope,
 															  type->decl->name, strlen(type->decl->name),
-															  c->debug.file.debug_file, sourceloc_row_1(decl->loc), type_size(type) * 8,
+															  c->debug.file.debug_file, sourceloc_row_1(decl->loc), type_bit_size(type),
 															  type_abi_alignment(type) * 8,
 															  elements, vec_size(elements),
 															  llvm_get_debug_type(c, enum_real_type));
@@ -363,10 +401,11 @@ static LLVMMetadataRef llvm_debug_enum_type(GenContext *c, Type *type, LLVMMetad
 static LLVMMetadataRef llvm_debug_raw_enum_type(GenContext *c, Type *type, LLVMMetadataRef scope)
 {
 	Decl *decl = type->decl;
+	scope = llvm_debug_decl_scope(c, decl, scope);
 	// FIXME TODO
 
 	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, "temp_enum", decl->loc, scope, LLVMDIFlagZero);
-	type->backend_debug_type = forward;
+	llvm_set_backend_debug_type(type, forward);
 
 	Type *enum_real_type = decl->enums.type_info->type->canonical;
 
@@ -393,7 +432,7 @@ static LLVMMetadataRef llvm_debug_raw_enum_type(GenContext *c, Type *type, LLVMM
 	LLVMMetadataRef real = LLVMDIBuilderCreateEnumerationType(c->debug.builder,
 															  scope,
 															  type->decl->name, strlen(type->decl->name),
-															  c->debug.file.debug_file, sourceloc_row_1(decl->loc), type_size(type) * 8,
+															  c->debug.file.debug_file, sourceloc_row_1(decl->loc), type_bit_size(type),
 															  type_abi_alignment(type) * 8,
 															  elements, vec_size(elements),
 															  llvm_get_debug_type(c, enum_real_type));
@@ -405,17 +444,18 @@ static LLVMMetadataRef llvm_debug_raw_enum_type(GenContext *c, Type *type, LLVMM
 static LLVMMetadataRef llvm_debug_structlike_type(GenContext *c, Type *type, LLVMMetadataRef scope)
 {
 	Decl *decl = type->decl;
+	scope = llvm_debug_decl_scope(c, decl, scope);
 
 	LLVMDIFlags flags = 0;
 
 	// Create a forward reference in case of recursive data.
 	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, "temp", decl->loc, scope, flags);
-	type->backend_debug_type = forward;
+	llvm_set_backend_debug_type(type, forward);
 
 	LLVMMetadataRef *elements = NULL;
 	Decl **members = decl->strukt.members;
-	unsigned count = vec_size(members);
-	for (unsigned i = 0; i < count; i++)
+	int count = vec_size(members);
+	for (int i = 0; i < count; i++)
 	{
 		Decl *member = members[i];
 		LLVMMetadataRef debug_info = llvm_get_debug_member(c,
@@ -431,12 +471,12 @@ static LLVMMetadataRef llvm_debug_structlike_type(GenContext *c, Type *type, LLV
 	LLVMMetadataRef real;
 
 	const char *extname = "";
-	unsigned extname_len = 0;
+	int extname_len = 0;
 	if (decl->name)
 	{
 		scratch_buffer_set_extern_decl_name(decl, true);
 		extname = scratch_buffer_to_string();
-		extname_len = scratch_buffer.len;
+		extname_len = scratch_buffer_len();
 	}
 	if (type->type_kind == TYPE_UNION)
 	{
@@ -446,8 +486,8 @@ static LLVMMetadataRef llvm_debug_structlike_type(GenContext *c, Type *type, LLV
 											decl->name ? strlen(decl->name) : 0,
 											c->debug.file.debug_file,
 											sourceloc_row_1(decl->loc),
-											type_size(type) * 8,
-											type_abi_alignment(type) * 8,
+											type_bit_size(type),
+											(uint32_t)type_abi_alignment(type) * 8,
 											LLVMDIFlagZero,
 											elements, vec_size(members),
 											c->debug.runtime_version,
@@ -462,7 +502,7 @@ static LLVMMetadataRef llvm_debug_structlike_type(GenContext *c, Type *type, LLV
 static LLVMMetadataRef llvm_debug_slice_type(GenContext *c, Type *type)
 {
 	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, type->name, 0, NULL, LLVMDIFlagZero);
-	type->backend_debug_type = forward;
+	llvm_set_backend_debug_type(type, forward);
 
 	LLVMMetadataRef elements[2] = {
 			llvm_get_debug_member(c, type_get_ptr(type->array.base), "ptr", 0, 0, forward, LLVMDIFlagZero),
@@ -473,15 +513,16 @@ static LLVMMetadataRef llvm_debug_slice_type(GenContext *c, Type *type)
 
 static LLVMMetadataRef llvm_debug_any_type(GenContext *c, Type *type)
 {
-	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, type->name, 0, NULL, LLVMDIFlagZero);
+	LLVMMetadataRef scope = type->type_kind == TYPE_INTERFACE ? llvm_debug_decl_scope(c, type->decl, NULL) : NULL;
+	LLVMMetadataRef forward = llvm_debug_forward_comp(c, type, type->name, 0, scope, LLVMDIFlagZero);
 
-	type->backend_debug_type = forward;
+	llvm_set_backend_debug_type(type, forward);
 
 	LLVMMetadataRef elements[2] = {
 			llvm_get_debug_member(c, type_voidptr, "ptr", 0, 0, forward, LLVMDIFlagZero),
 			llvm_get_debug_member(c, type_typeid, "type", type_size(type_voidptr), 0, forward, LLVMDIFlagZero)
 	};
-	return llvm_get_debug_struct(c, type, type->name, elements, 2, 0, NULL, LLVMDIFlagZero);
+	return llvm_get_debug_struct(c, type, type->name, elements, 2, 0, scope, LLVMDIFlagZero);
 }
 
 static LLVMMetadataRef llvm_debug_errunion_type(GenContext *c, Type *type)
@@ -501,21 +542,19 @@ static LLVMMetadataRef llvm_debug_array_type(GenContext *c, Type *type)
 		vec_add(ranges, LLVMDIBuilderGetOrCreateSubrange(c->debug.builder, 0, current_type->canonical->array.len));
 		current_type = current_type->canonical->array.base;
 	}
-	if (!current_type->backend_debug_type)
+	if (!llvm_get_cached_backend_debug_type(current_type))
 	{
-		type->backend_debug_type = llvm_debug_forward_comp(c, type, type->name, 0, NULL, LLVMDIFlagZero);
+		llvm_set_backend_debug_type(type, llvm_debug_forward_comp(c, type, type->name, 0, NULL, LLVMDIFlagZero));
 	}
 	LLVMMetadataRef real = LLVMDIBuilderCreateArrayType(
 			c->debug.builder,
-			type_size(type) * 8,
-			type_abi_alignment(current_type) * 8,
+			type_bit_size(type),
+			(uint32_t)type_abi_alignment(current_type) * 8,
 			llvm_get_debug_type(c, current_type),
 			ranges, vec_size(ranges));
 
-	if (type->backend_debug_type)
-	{
-		LLVMMetadataReplaceAllUsesWith(type->backend_debug_type, real);
-	}
+	LLVMMetadataRef forward = llvm_get_cached_backend_debug_type(type);
+	if (forward) LLVMMetadataReplaceAllUsesWith(forward, real);
 	return real;
 }
 
@@ -535,19 +574,20 @@ static LLVMMetadataRef llvm_debug_typedef_type(GenContext *c, Type *type)
 	Type *original_type = type->type_kind == TYPE_ALIAS ? type->canonical : decl->distinct->type;
 
 	// Use forward references in case we haven't resolved the original type, since we could have this:
-	if (!type->canonical->backend_debug_type)
+	if (!llvm_get_cached_backend_debug_type(type->canonical))
 	{
-		type->backend_debug_type = llvm_debug_forward_comp(c, type, type->name, decl->loc, NULL, LLVMDIFlagZero);
+		llvm_set_backend_debug_type(type, llvm_debug_forward_comp(c, type, type->name, decl->loc, NULL, LLVMDIFlagZero));
 	}
 	LLVMMetadataRef real = LLVMDIBuilderCreateTypedef(c->debug.builder,
 													  llvm_get_debug_type(c, original_type),
 													  decl->name, strlen(decl->name),
 													  c->debug.file.debug_file, sourceloc_row_1(decl->loc),
-													  c->debug.file.debug_file, type_abi_alignment(type) * 8);
-	if (type->backend_debug_type)
+													  llvm_debug_decl_scope(c, decl, c->debug.file.debug_file), (uint32_t)type_abi_alignment(type) * 8);
+	LLVMMetadataRef forward = llvm_get_cached_backend_debug_type(type);
+	if (forward)
 	{
-		LLVMMetadataReplaceAllUsesWith(type->backend_debug_type, real);
-		type->backend_debug_type = real;
+		LLVMMetadataReplaceAllUsesWith(forward, real);
+		llvm_set_backend_debug_type(type, real);
 	}
 	return real;
 }
@@ -563,7 +603,7 @@ static LLVMMetadataRef llvm_debug_vector_type(GenContext *c, Type *type)
 	}
 	return LLVMDIBuilderCreateVectorType(
 			c->debug.builder,
-			type_size(type) * 8,
+			type_bit_size(type),
 			type_abi_alignment(current_type) * 8,
 			llvm_get_debug_type(c, current_type),
 			ranges, vec_size(ranges));
@@ -579,7 +619,8 @@ static LLVMMetadataRef llvm_debug_func_type(GenContext *c, Type *type)
 		llvm_get_debug_type(c, param->type);
 	}
 	// 2. We might be done!
-	if (type->backend_debug_type) return type->backend_debug_type;
+	LLVMMetadataRef cached = llvm_get_cached_backend_debug_type(type);
+	if (cached) return cached;
 
 	// 3. Otherwise generate:
 	LLVMMetadataRef params[MAX_PARAMS + 1];
@@ -595,21 +636,37 @@ static LLVMMetadataRef llvm_debug_func_type(GenContext *c, Type *type)
 	}
 
 	// 4. We might be done again!
-	if (type->backend_debug_type) return type->backend_debug_type;
+	cached = llvm_get_cached_backend_debug_type(type);
+	if (cached) return cached;
 
 	return LLVMDIBuilderCreateSubroutineType(c->debug.builder,
-	                                         c->debug.file.debug_file,
-	                                         params,
-	                                         index, 0);
+	                                                         c->debug.file.debug_file,
+	                                                         params,
+	                                                         index, 0);
 }
 
 
+static LLVMMetadataRef llvm_debug_decl_scope(GenContext *c, Decl *decl, LLVMMetadataRef scope)
+{
+	if (!decl->name || decl->is_extern || decl->has_extname || !decl->unit || !decl->unit->module) return scope;
+	if (decl->unit == compiler.context.core_unit) return scope;
+	if ((decl->decl_kind == DECL_STRUCT || decl->decl_kind == DECL_UNION) && decl->strukt.parent) return scope;
+	const char *path = decl->unit->module->name->module;
+	LLVMMetadataRef ns = NULL;
+	while (true)
+	{
+		const char *sep = strstr(path, "::");
+		size_t len = sep ? (size_t)(sep - path) : strlen(path);
+		ns = LLVMDIBuilderCreateNameSpace(c->debug.builder, ns, path, len, false);
+		if (!sep) return ns;
+		path = sep + 2;
+	}
+}
+
 static inline LLVMMetadataRef llvm_get_debug_type_internal(GenContext *c, Type *type, LLVMMetadataRef scope)
 {
-	if (type->backend_debug_type)
-	{
-		return type->backend_debug_type;
-	}
+	LLVMMetadataRef cached = llvm_get_cached_backend_debug_type(type);
+	if (cached) return cached;
 	// Consider special handling of UTF8 arrays.
 	switch (type->type_kind)
 	{
@@ -618,7 +675,11 @@ static inline LLVMMetadataRef llvm_get_debug_type_internal(GenContext *c, Type *
 			UNREACHABLE
 		case TYPE_BITSTRUCT:
 		case TYPE_OPTIONAL:
-			return type->backend_debug_type = llvm_get_debug_type(c, type_lowering(type));
+		{
+			LLVMMetadataRef inner = llvm_get_debug_type(c, type_lowering(type));
+			if (LLVMDIIsTemporary(inner)) return inner;
+			return llvm_set_backend_debug_type(type, inner);
+		}
 		case TYPE_BOOL:
 			return llvm_debug_simple_type(c, type, DW_ATE_boolean);
 		case TYPE_I8:
@@ -639,39 +700,38 @@ static inline LLVMMetadataRef llvm_get_debug_type_internal(GenContext *c, Type *
 		case TYPE_BF16:
 		case TYPE_F32:
 		case TYPE_F64:
-		case TYPE_F128:
 			return llvm_debug_simple_type(c, type, DW_ATE_float);
 		case VECTORS:
-			return type->backend_debug_type = llvm_debug_vector_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_vector_type(c, type));
 		case TYPE_VOID:
 			return NULL;
 		case TYPE_TYPEID:
-			return type->backend_debug_type = llvm_debug_typeid_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_typeid_type(c, type));
 		case TYPE_POINTER:
 		case TYPE_FUNC_PTR:
-			return type->backend_debug_type = llvm_debug_pointer_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_pointer_type(c, type));
 		case TYPE_ENUM:
-			return type->backend_debug_type = llvm_debug_enum_type(c, type, scope);
-		case TYPE_CONSTDEF:
-			return type->backend_debug_type = llvm_debug_raw_enum_type(c, type, scope);
+			return llvm_set_backend_debug_type(type, llvm_debug_enum_type(c, type, scope));
+		case TYPE_CONSTSET:
+			return llvm_set_backend_debug_type(type, llvm_debug_raw_enum_type(c, type, scope));
 		case TYPE_FUNC_RAW:
-			return type->backend_debug_type = llvm_debug_func_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_func_type(c, type));
 		case TYPE_STRUCT:
 		case TYPE_UNION:
-			return type->backend_debug_type = llvm_debug_structlike_type(c, type, scope);
+			return llvm_set_backend_debug_type(type, llvm_debug_structlike_type(c, type, scope));
 		case TYPE_TYPEDEF:
 		case TYPE_ALIAS:
-			return type->backend_debug_type = llvm_debug_typedef_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_typedef_type(c, type));
 		case TYPE_FLEXIBLE_ARRAY:
 		case TYPE_ARRAY:
-			return type->backend_debug_type = llvm_debug_array_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_array_type(c, type));
 		case TYPE_SLICE:
-			return type->backend_debug_type = llvm_debug_slice_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_slice_type(c, type));
 		case TYPE_ANYFAULT:
-			return type->backend_debug_type = llvm_debug_errunion_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_errunion_type(c, type));
 		case TYPE_INTERFACE:
 		case TYPE_ANY:
-			return type->backend_debug_type = llvm_debug_any_type(c, type);
+			return llvm_set_backend_debug_type(type, llvm_debug_any_type(c, type));
 	}
 	UNREACHABLE
 }

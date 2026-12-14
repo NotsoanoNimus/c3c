@@ -1,4 +1,5 @@
 module std::compression::qoi;
+import std::bits, std::io;
 
 const int PIXELS_MAX = 400_000_000;
 
@@ -7,7 +8,7 @@ const int PIXELS_MAX = 400_000_000;
  Purely informative. It will be saved to the file header,
  but does not affect how chunks are en-/decoded.
 *>
-constdef QOIColorspace : char
+constset QOIColorspace : char
 {
 	<* sRGB with linear alpha *>
 	SRGB = 0,
@@ -21,7 +22,7 @@ constdef QOIColorspace : char
  AUTO can be used when decoding to automatically determine
  the channels from the file's header.
 *>
-constdef QOIChannels : inline char
+constset QOIChannels : inline char
 {
 	AUTO = 0,
 	RGB = 3,
@@ -43,12 +44,14 @@ struct QOIDesc
  QOI Errors.
  These are all the possible bad outcomes.
 *>
-faultdef INVALID_PARAMETERS, FILE_OPEN_FAILED, FILE_WRITE_FAILED, INVALID_DATA, TOO_MANY_PIXELS;
-
-
-// Let the user decide if they want to use std::io
-module std::compression::qoi @if(!$feature(QOI_NO_STDIO));
-import std::io;
+excuse
+{
+	INVALID_PARAMETERS,
+	FILE_OPEN_FAILED,
+	FILE_WRITE_FAILED,
+	INVALID_DATA,
+	TOO_MANY_PIXELS
+}
 
 <*
  Encode raw RGB or RGBA pixels into a QOI image and write it to the
@@ -104,12 +107,6 @@ fn char[]? read(Allocator allocator, String filename, QOIDesc* desc, QOIChannels
 	// pass data to decode function
 	return decode(allocator, data, desc, channels);
 }
-
-
-
-// Back to basic non-stdio mode
-module std::compression::qoi;
-import std::bits;
 
 <*
  Encode raw RGB or RGBA pixels into a QOI image in memory.

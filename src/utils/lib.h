@@ -15,6 +15,11 @@
 const char *download_file(const char *url, const char *resource, const char *file_path, bool show_progress);
 bool download_available(void);
 
+// SHA-256 as 64 lowercase hex characters. The file version returns NULL if the file can't be read.
+const char *sha256_hex(const void *data, size_t len);
+const char *sha256_file_hex(const char *path);
+bool hex_equals(const char *a, const char *b);
+
 #define ELEMENTLEN(x) (sizeof(x) / sizeof(x[0]))
 extern const char *compiler_exe_name;
 
@@ -32,9 +37,9 @@ typedef struct
 
 typedef struct
 {
-	Version macos_deploy_target;
-	Version macos_min_deploy_target;
-} MacSDK;
+	Version deploy_target;
+	Version min_deploy_target;
+} DarwinSDK;
 
 typedef struct {
 	char* windows_sdk_path;
@@ -52,14 +57,16 @@ extern jmp_buf on_err_jump;
 extern bool debug_log;
 
 extern uintptr_t arena_zero;
-struct ScratchBuf { char str[MAX_STRING_BUFFER]; uint32_t len; };
-extern struct ScratchBuf scratch_buffer;
+struct ScratchBuf { char str[MAX_STRING_BUFFER]; int len; };
+extern struct ScratchBuf *sb_current;
 
 
 typedef struct Task_
 {
-	void (*task)(void *arg);
+	bool (*task)(void *arg);
 	void *arg;
+	// Estimated work; costlier tasks start first to shorten the tail.
+	size_t cost;
 } Task;
 
 uint16_t *win_utf8to16(const char *name);
@@ -68,6 +75,11 @@ char *win_utf16to8(const uint16_t *name);
 bool dir_make(const char *path);
 bool dir_make_recursive(char *path);
 const char *dir_make_temp_dir(void);
+// Same, but creates the directory inside `base`.
+const char *dir_make_temp_dir_in(const char *base);
+// Delete the directory (recursively) in dir_delete_registered(), which runs on every exit path.
+void dir_delete_on_cleanup(const char *path);
+void dir_delete_registered(void);
 // Use as if it was chdir(...) == 0
 bool dir_change(const char *path);
 const char *filename(const char *path);
@@ -77,8 +89,10 @@ const char* find_lib_dir(void);
 const char *find_rel_exe_dir(const char *dir);
 
 void file_copy_file(const char *src_path, const char *dst_path, bool overwrite);
+void file_copy_dir(const char *src_path, const char *dst_path);
 void file_delete_all_files_in_dir_with_suffix(const char *dir, const char *suffix);
 bool file_delete_file(const char *path);
+bool file_replace(const char *src_path, const char *dst_path);
 void file_delete_dir(const char *path);
 bool file_is_dir(const char *file);
 bool file_exists(const char *path);
@@ -93,13 +107,13 @@ size_t file_clean_buffer(char *buffer, const char *path, size_t file_size);
 char *file_get_dir(const char *full_path);
 void file_create_folders(const char *name);
 void file_get_dir_and_filename_from_full(const char *full_path, char **filename, char **dir_path);
-void file_find_top_dir();
+bool file_find_top_dir(void);
 bool file_has_suffix_in_list(const char *file_name, int name_len, const char **suffix_list, int suffix_count);
 void file_add_wildcard_files(const char ***files, const char *path, bool recursive, const char **suffix_list, int suffix_count);
 char *file_append_path(const char *path, const char *name);
 const char *file_append_path_temp(const char *path, const char *name);
 
-const char **target_expand_source_names(const char *base_dir, const char** dirs, const char **suffix_list, const char ***object_list_ref, int suffix_count, bool error_on_mismatch);
+const char **target_expand_source_names(const char *base_dir, const char** dirs, const char **suffix_list, const char ***object_list_ref, const char ***llvm_ir_list_ref, int suffix_count, bool error_on_mismatch);
 
 char * execute_cmd(const char *cmd, bool ignore_failure, const char *stdin_string, size_t limit);
 
@@ -107,7 +121,9 @@ bool execute_cmd_failable(const char *cmd, char **result, const char *stdin_stri
 void *cmalloc(size_t size);
 void *ccalloc(size_t size, size_t elements);
 void memory_init(size_t max_mem);
-void memory_release();
+void memory_release(void);
+
+
 
 #define ptrid(ptr_) ((((uintptr_t)(ptr_)) - arena_zero) / 16)
 #define idptr(id_) ((void*)(((uintptr_t)id_) * 16 + arena_zero))
@@ -131,23 +147,30 @@ static inline void *malloc_arena(size_t len)
 }
 #endif
 void free_arena(void);
-void print_arena_status(void);
+void arena_stats(size_t *memory, int *allocations, size_t *string_memory, int *string_allocations);
 void run_arena_allocator_tests(void);
-void taskqueue_run(int threads, Task **task_list);
+bool taskqueue_run(int threads, Task **task_list);
+void lock_acquire(void);
+void lock_release(void);
 int cpus(void);
+const char *host_os_name(void);
+const char *host_cpu_name(void);
+int64_t host_memory(void);
 const char *date_get(void);
 const char *time_get(void);
 
 const char *str_remove_suffix(const char *name, const char *suffix);
 bool str_has_suffix(const char *name, const char *suffix);
 bool str_start_with(const char *name, const char *prefix);
+bool str_contains(const char *haystack, const char *needle);
 char *str_trim(char *str);
 const char *str_trim_start(const char *str);
 void str_trim_end(char *str);
 char *str_cat(const char *a, const char *b);
 char *str_cat_len(const char *a, size_t a_len, const char *b, size_t b_len);
 // Search a list of strings and return the matching element or -1 if none found.
-int str_findlist(const char *value, unsigned count, const char** elements);
+int str_findlist(const char *value, int count, const char** elements);
+void str_list_add_all_unique(const char ***list, const char **items);
 // Sprintf style, saved to an arena allocated string
 char *str_printf(const char *var, ...) __printflike(1, 2);
 char *str_vprintf(const char *var, va_list list);
@@ -165,16 +188,21 @@ bool str_has_no_uppercase(const char *string);
 bool str_is_valid_module_name(const char *name);
 char *str_copy(const char *start, size_t str_len);
 char *str_dup(const char *str);
+void stable_identifier_hash(const char *name, uint64_t output[2]);
 
+const char *slice_copy(StringSlice slice);
 StringSlice slice_next_token(StringSlice *slice, char separator);
 static inline bool slice_strcmp(StringSlice slice, const char *other);
 static inline StringSlice slice_from_string(const char *data);
 void slice_trim(StringSlice *slice);
 
+void scratch_buffer_push(void);
+void scratch_buffer_pop(void);
 void scratch_buffer_clear(void);
 void scratch_buffer_delete(size_t len);
 void scratch_buffer_append(const char *string);
 void scratch_buffer_append_len(const char *string, size_t len);
+void scratch_buffer_append_slice(StringSlice slice);
 bool scratch_buffer_may_append(size_t len);
 void scratch_buffer_append_char(char c);
 void scratch_buffer_append_in_quote(const char *string);
@@ -184,10 +212,15 @@ void scratch_buffer_append_signed_int(int64_t i);
 void scratch_buffer_append_double(double d);
 void scratch_buffer_append_shell_escaped(const char *string);
 void scratch_buffer_append_cmd_argument(const char *string);
+void scratch_buffer_append_native_safe_path(const char *data, int len);
 UNUSED void scratch_buffer_append_unsigned_int(uint64_t i);
 void scratch_buffer_printf(const char *format, ...);
 char *scratch_buffer_to_string(void);
 char *scratch_buffer_copy(void);
+char *scratch_buffer_end_ptr(void);
+int scratch_buffer_len(void);
+const char *scratch_buffer_ptr(void);
+void scratch_buffer_set_len(int len);
 
 static inline bool is_power_of_two(uint64_t x);
 static inline uint32_t next_highest_power_of_2(uint32_t v);
@@ -217,10 +250,10 @@ INLINE char char_nibble_to_hex(int c);
 static inline uint32_t fnv1a(const char *key, uint32_t len);
 static inline uint64_t a5hash(const char *key, uint32_t len, uint64_t seed);
 
-INLINE uint32_t vec_size(const void *vec);
+INLINE int32_t vec_size(const void *vec);
 static inline void vec_resize(void *vec, uint32_t new_size);
 static inline void vec_pop(void *vec);
-static inline void vec_erase_at(void *vec, unsigned i);
+static inline void vec_erase_at(void *vec, int i);
 
 #define NUMBER_CHAR_CASE '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9'
 #define UPPER_CHAR_CASE 'A': case 'B': case 'C': case 'D': case 'E': case 'F': case 'G': case 'H': case 'I': case 'J': \
@@ -343,17 +376,17 @@ static inline uint64_t a5hash(const char *key, uint32_t len, uint64_t seed)
 
 typedef struct
 {
-	uint32_t size;
-	uint32_t capacity;
+	int size;
+	int capacity;
 	char data[];
 } VHeader_;
 
 static inline VHeader_* vec_new_(size_t element_size, size_t capacity)
 {
-	ASSERT(capacity < UINT32_MAX);
-	ASSERT(element_size < UINT32_MAX / 100);
+	ASSERT(capacity < INT_MAX);
+	ASSERT(element_size < INT_MAX / 100);
 	VHeader_ *header = CALLOC(element_size * capacity + sizeof(VHeader_));
-	header->capacity = (uint32_t)capacity;
+	header->capacity = (int)capacity;
 	return header;
 }
 
@@ -374,14 +407,14 @@ static inline void vec_pop(void *vec)
 	header[-1].size--;
 }
 
-static inline void vec_erase_front(void  *vec, unsigned to_erase)
+static inline void vec_erase_front(void  *vec, int to_erase)
 {
 	if (!to_erase) return;
 	ASSERT(vec);
-	unsigned size = vec_size(vec);
+	int size = vec_size(vec);
 	ASSERT(size >= to_erase);
 	void **vecptr = (void**)vec;
-	for (int i = to_erase; i < size; i++)
+	for (int i = (int)to_erase; i < (int)size; i++)
 	{
 		vecptr[i - to_erase] = vecptr[i];
 	}
@@ -389,13 +422,13 @@ static inline void vec_erase_front(void  *vec, unsigned to_erase)
 	header[-1].size -= to_erase;
 }
 
-static inline void vec_erase_at(void *vec, unsigned i)
+static inline void vec_erase_at(void *vec, int i)
 {
 	ASSERT(vec);
-	unsigned size = vec_size(vec);
+	int size = vec_size(vec);
 	ASSERT(size > i);
 	void **vecptr = (void**)vec;
-	for (int j = i + 1; j < size; j++)
+	for (int j = (int)i + 1; j < (int)size; j++)
 	{
 		vecptr[j - 1] = vecptr[j];
 	}
@@ -416,7 +449,7 @@ static inline void* expand_(void *vec, size_t element_size)
 	}
 	if (header->size == header->capacity)
 	{
-		VHeader_ *new_array = vec_new_(element_size, header->capacity << 1U);
+		VHeader_ *new_array = vec_new_(element_size, header->capacity << 1);
 #if IS_GCC
 		// I've yet to figure out why GCC insists that this is trying to copy
 		// 8 bytes over a size zero array.
@@ -448,8 +481,8 @@ type__* CONCAT(foreach_it_, __LINE__) = CONCAT(foreach_vec_, __LINE__); \
 for (type__* name__ ; CONCAT(foreach_it_, __LINE__) < CONCAT(foreach_vecend_, __LINE__) ? (name__ = CONCAT(foreach_it_, __LINE__), true) : false; CONCAT(foreach_it_, __LINE__)++)
 
 #define FOREACH_IDX(idx__, type__, name__, vec__) \
-type__* CONCAT(foreach_vec_, __LINE__) = (vec__); uint32_t CONCAT(foreach_vecsize_, __LINE__) = vec_size(CONCAT(foreach_vec_, __LINE__)); \
-uint32_t idx__ = 0; \
+type__* CONCAT(foreach_vec_, __LINE__) = (vec__); int CONCAT(foreach_vecsize_, __LINE__) = vec_size(CONCAT(foreach_vec_, __LINE__)); \
+int idx__ = 0; \
 for (type__ name__ ; idx__ < CONCAT(foreach_vecsize_, __LINE__) ? (name__ = CONCAT(foreach_vec_, __LINE__)[idx__], true) : false; idx__++)
 
 #define VECNEW(_type, _capacity) ((_type *)(vec_new_(sizeof(_type), _capacity) + 1))
@@ -462,21 +495,21 @@ for (type__ name__ ; idx__ < CONCAT(foreach_vecsize_, __LINE__) ? (name__ = CONC
 #define vec_insert_first(vec_, value_) do { \
  void *__temp = expand_((vec_), sizeof(*(vec_))); \
  (vec_) = __temp;                           \
- unsigned __xsize = vec_size(vec_); \
- for (unsigned __x = __xsize - 1; __x > 0; __x--) (vec_)[__x] = (vec_)[__x - 1]; \
+ int __xsize = vec_size(vec_); \
+ for (int __x = __xsize - 1; __x > 0; __x--) (vec_)[__x] = (vec_)[__x - 1]; \
  (vec_)[0] = value_;       \
  } while (0)
 
 #define vec_insert_at(vec_, _at, value_) do { \
  void *__temp = expand_((vec_), sizeof(*(vec_))); \
  (vec_) = __temp;                           \
- unsigned __xsize = vec_size(vec_); \
- for (unsigned __x = __xsize - 1; __x > _at; __x--) (vec_)[__x] = (vec_)[__x - 1]; \
+ int __xsize = vec_size(vec_); \
+ for (int __x = __xsize - 1; __x > _at; __x--) (vec_)[__x] = (vec_)[__x - 1]; \
  (vec_)[_at] = value_;       \
  } while (0)
 
 #if IS_GCC || IS_CLANG
-#define VECLAST(_vec) ({ unsigned _size = vec_size(_vec); _size ? (_vec)[_size - 1] : NULL; })
+#define VECLAST(_vec) ({ int _size = vec_size(_vec); _size ? (_vec)[_size - 1] : NULL; })
 #else
 #define VECLAST(_vec) (vec_size(_vec) ? (_vec)[vec_size(_vec) - 1] : NULL)
 #endif
@@ -505,8 +538,10 @@ for (type__ name__ ; idx__ < CONCAT(foreach_vecsize_, __LINE__) ? (name__ = CONC
 
 
 char *realpath(const char *path, char *resolved_path);
+char *win_getcwd(char *buffer, int size);
 
 #define mkdir(name, unused) _mkdir(name)
+#define getcwd(buffer, size) win_getcwd(buffer, size)
 
 #endif
 
@@ -521,7 +556,7 @@ static inline StringSlice slice_from_string(const char *data)
 	return (StringSlice) { data, strlen(data) };
 }
 
-INLINE uint32_t vec_size(const void *vec)
+INLINE int vec_size(const void *vec)
 {
 	if (!vec) return 0;
 	const VHeader_ *header = vec;
@@ -798,3 +833,14 @@ const char *zip_dir_iterator(FILE *zip, ZipDirIterator *iterator);
 const char *zip_dir_iterator_next(ZipDirIterator *iterator, ZipFile *file);
 const char *zip_file_read(FILE *zip, ZipFile *file, void **buffer_ptr);
 const char *zip_file_write(FILE *zip, ZipFile *file, const char *dir, bool overwrite);
+
+typedef struct
+{
+	const char *name;
+	// Read the contents from this file, otherwise use 'data' and 'size'.
+	const char *file_path;
+	const char *data;
+	size_t size;
+} ZipEntry;
+
+const char *zip_create(const char *zip_path, const ZipEntry *entries, size_t count);

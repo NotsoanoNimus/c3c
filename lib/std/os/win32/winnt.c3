@@ -1,4 +1,4 @@
-module std::os::win32 @if(env::WIN32);
+module std::os::win32 @feat(WIN32);
 
 enum Win32_MEM_EXTENDED_PARAMETER_TYPE : CInt
 {
@@ -13,7 +13,7 @@ enum Win32_MEM_EXTENDED_PARAMETER_TYPE : CInt
 }
 alias Win32_PMEM_EXTENDED_PARAMETER_TYPE = Win32_MEM_EXTENDED_PARAMETER_TYPE;
 
-constdef Win32_MEM_EXTENDED_PARAMETER_ATTRIBUTE : Win32_DWORD64
+constset Win32_MEM_EXTENDED_PARAMETER_ATTRIBUTE : Win32_DWORD64
 {
 	<* The allocation is non-pageable. *>
 	NONPAGED       = 0x02,

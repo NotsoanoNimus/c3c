@@ -66,23 +66,28 @@ typedef struct
 	} opt;
 } LLVMPasses;
 
+void llvm_setup(void);
 bool llvm_run_passes(LLVMModuleRef m, LLVMTargetMachineRef tm, LLVMPasses *passes);
-bool llvm_link_elf(const char **args, int arg_count, const char **error_string);
-bool llvm_link_macho(const char **args, int arg_count, const char **error_string);
-bool llvm_link_coff(const char **args, int arg_count, const char **error_string);
-bool llvm_link_wasm(const char **args, int arg_count, const char **error_string);
-bool llvm_link_mingw(const char **args, int arg_count, const char **error_string);
+bool llvm_link_elf(const char **args, int arg_count);
+bool llvm_link_macho(const char **args, int arg_count);
+bool llvm_link_coff(const char **args, int arg_count);
+bool llvm_link_wasm(const char **args, int arg_count);
+bool llvm_link_mingw(const char **args, int arg_count);
 bool llvm_ar(const char *out_name, const char **args, size_t count, int ArFormat);
 
 LLVMValueRef LLVMConstBswap(LLVMValueRef ConstantVal);
+bool LLVMDIIsTemporary(LLVMMetadataRef value);
 void LLVMMemCpySetVolatile(LLVMValueRef memcpy, LLVMValueRef val);
 bool LLVMHasUseList(LLVMValueRef value);
 void LLVMBuilderSetFastMathFlags(LLVMBuilderRef Builder, FastMathOption option);
 void LLVMSetDSOLocal(LLVMValueRef Global, bool value);
+void LLVMSetTargetMachineEmitFunctionSections(LLVMTargetMachineRef ref, bool emit_function_sections);
+void LLVMSetTargetMachineEmitDataSections(LLVMTargetMachineRef ref, bool emit_data_sections);
 void LLVMSetTargetMachineUseInitArray(LLVMTargetMachineRef ref, bool use_init_array);
 void LLVMSetTargetMachineEmulatedTLS(LLVMTargetMachineRef ref, bool emulated_tls);
 void LLVMSetNoSanitizeAddress(LLVMValueRef Global);
 unsigned LLVMGetFunctionInstructionCount(LLVMValueRef function);
+unsigned LLVMGetModuleInstructionCount(LLVMModuleRef module);
 
 #ifdef __cplusplus
 }

@@ -2,8 +2,8 @@
  Gzip compression and decompression module (DEFLATE).
 
  API:
- - fn char[]?   compress(Allocator allocator, char[] src, ...)
- - fn void?     compress_stream(OutStream writer, char[] src, ...)
+ - fn char[]?   compress(Allocator allocator, char[] src, ..., int level = deflate::DEFAULT_LEVEL)
+ - fn void?     compress_stream(OutStream writer, char[] src, ..., int level = deflate::DEFAULT_LEVEL)
  - fn Gzip?     uncompress(Allocator allocator, char[] src)
  - fn char[]?   uncompress_bytes(Allocator allocator, char[] src)
  - fn void?     uncompress_stream(OutStream writer, InStream src)
@@ -14,9 +14,9 @@
  Streaming and concatenation support added by Manu Linares.
 *>
 module std::compression::gzip;
-import std::io, std::hash::crc32, std::compression::deflate, std::encoding::codepage;
+import std::io, std::hash::crc32, std::compression::deflate, std::encoding::codepage, std::math;
 
-faultdef CORRUPT_HEADER, CORRUPT_DATA, UNSUPPORTED_METHOD, IO_ERROR;
+excuse { CORRUPT_HEADER, CORRUPT_DATA, UNSUPPORTED_METHOD, IO_ERROR }
 
 struct GzipHeader @packed
 {
@@ -59,19 +59,27 @@ fn void Gzip.free(&self)
 	alloc::free(self.allocator, self.uncompressed);
 }
 
+<*
+ @param level : `deflate::MIN_LEVEL (fastest) to deflate::MAX_LEVEL (smallest output).`
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL
+*>
 fn char[]? compress(Allocator allocator, char[] src, bool hcrc = false,
-	char[] extra = {}, String name = "", String comment = "")
+	char[] extra = {}, String name = "", String comment = "", int level = deflate::DEFAULT_LEVEL)
 {
 	ByteWriter bw;
 	bw.init(allocator);
-	compress_stream(&bw, src, hcrc, extra, name, comment)!;
+	compress_stream(&bw, src, hcrc, extra, name, comment, level)!;
 	return bw.array_view();
 }
 
-fn void? compress_stream(OutStream writer, char[] src, bool hcrc = false, char[] extra = {}, String name = "", String comment = "")
+<*
+ @param level : `deflate::MIN_LEVEL (fastest) to deflate::MAX_LEVEL (smallest output).`
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL
+*>
+fn void? compress_stream(OutStream writer, char[] src, bool hcrc = false, char[] extra = {}, String name = "", String comment = "", int level = deflate::DEFAULT_LEVEL)
 {
 	GzipWriter gz;
-	gz.init(tmem, writer, hcrc, extra, name, comment)!;
+	gz.init(tmem, writer, hcrc, extra, name, comment, level)!;
 	gz.write(src)!;
 	gz.close()!;
 }
@@ -119,10 +127,8 @@ fn void? uncompress_stream(OutStream writer, InStream src)
 fn void? do_uncompress(GzipReader* reader, OutStream writer) @private
 {
 	char[32768] buf;
-	while (true)
+	while (sz n = io::read_buffer(reader, &buf)!)
 	{
-		sz n = reader.read(buf[..])!;
-		if (n == 0) break;
 		writer.write(buf[:n])!;
 	}
 }
@@ -131,13 +137,17 @@ fn void? do_uncompress(GzipReader* reader, OutStream writer) @private
 struct GzipWriter (OutStream)
 {
 	OutStream next;
-	deflate::Deflater deflater;
-	crc32::Crc32 hasher;
-	usz total_in;
+	Deflater deflater;
+	Crc32 hasher;
+	long total_in;
 }
 
+<*
+ @param level : `deflate::MIN_LEVEL (fastest) to deflate::MAX_LEVEL (smallest output).`
+ @require level >= deflate::MIN_LEVEL && level <= deflate::MAX_LEVEL
+*>
 fn void? GzipWriter.init(&self, Allocator allocator, OutStream writer, bool hcrc = false,
-	char[] extra = {}, String name = "", String comment = "")
+	char[] extra = {}, String name = "", String comment = "", int level = deflate::DEFAULT_LEVEL)
 {
 	self.next = writer;
 	self.hasher.init();
@@ -147,6 +157,8 @@ fn void? GzipWriter.init(&self, Allocator allocator, OutStream writer, bool hcrc
 		.id  = { GZIP_ID1, GZIP_ID2 },
 		.flg = { .hcrc = hcrc, .extra = extra.len > 0, .name = name.len > 0, .comment = comment.len > 0 },
 		.cm  = GZIP_CM_DEFLATE,
+		// RFC 1952: 2 = slowest algorithm (best compression), 4 = fastest algorithm.
+		.xfl = level == deflate::MAX_LEVEL ? 2 : (level == deflate::MIN_LEVEL ? 4 : 0),
 		.os  = 0xff,
 	};
 
@@ -168,14 +180,14 @@ fn void? GzipWriter.init(&self, Allocator allocator, OutStream writer, bool hcrc
 	}
 	self.next.write(h.array_view())!;
 
-	self.deflater.init(allocator, self.next);
+	self.deflater.init(allocator, self.next, level);
 }
 
 fn sz? GzipWriter.write(&self, char[] bytes) @dynamic
 {
 	if (!bytes.len) return 0;
 	self.hasher.update(bytes);
-	self.total_in += (usz)bytes.len;
+	self.total_in += bytes.len;
 	return self.deflater.write(bytes);
 }
 
@@ -204,26 +216,40 @@ struct GzipMetadata
 struct GzipReader (InStream)
 {
 	InStream source;
-	deflate::Inflater* inflater;
-	crc32::Crc32 hasher;
-	usz total_out;
+	Inflater* inflater;
+	Crc32 hasher;
+	long total_out;
 	bool header_read;
 	bool footer_verified;
 	GzipMetadata metadata;
 	char* bit_buf;
 	Allocator allocator;
+	sz unused_pos;
+	sz unused_len;
+}
+
+fn sz? read_source(GzipReader* self, char[] bytes) @private
+{
+	sz copied = 0;
+	if (self.unused_pos < self.unused_len)
+	{
+		copied = math::min(bytes.len, self.unused_len - self.unused_pos);
+		mem::copy(bytes.ptr, self.bit_buf + self.unused_pos, copied);
+		self.unused_pos += copied;
+	}
+	while (copied < bytes.len)
+	{
+		sz n = io::read_buffer(self.source, bytes[copied..])!;
+		if (!n) break;
+		copied += n;
+	}
+	return copied;
 }
 
 fn void? GzipReader.init(&self, InStream reader, Allocator allocator = tmem)
 {
-	self.source = reader;
-	self.allocator = allocator;
+	*self = { .source = reader, .allocator = allocator };
 	self.hasher.init();
-	self.total_out = 0;
-	self.header_read = false;
-	self.footer_verified = false;
-	self.metadata = {};
-	self.inflater = null;
 }
 
 fn void GzipReader.free_metadata(&self, Allocator allocator)
@@ -238,6 +264,7 @@ fn void GzipReader.free_metadata(&self, Allocator allocator)
 
 fn sz? GzipReader.read(&self, char[] bytes) @dynamic
 {
+	if (!self.source) return io::CLOSED~;
 	if (self.footer_verified) return 0;
 
 	if (!self.header_read)
@@ -250,46 +277,43 @@ fn sz? GzipReader.read(&self, char[] bytes) @dynamic
 		self.inflater.init(self.source, self.bit_buf[:8192]);
 	}
 
-	sz? n_res = self.inflater.read(bytes);
-	if (catch err = n_res)
-	{
-		return err~;
-	}
+	sz n = io::read_buffer(self.inflater, bytes)!;
 
-	sz n = n_res;
 	if (n > 0)
 	{
 		self.hasher.update(bytes[:n]);
-		self.total_out += (usz)n;
+		self.total_out += n;
 		return n;
 	}
 
 	if (!self.footer_verified)
 	{
+		self.unused_pos = 0;
+		self.unused_len = !&self.source.seek || @catch(self.source.seek(0, FROM_CURSOR))
+			? self.inflater.copy_unused_input(self.bit_buf[:8192]) : 0;
+
 		self.inflater.close()!;
 
-		if (try self.source.seek(0, FROM_CURSOR))
-		{
-			uint crc_stored = io::read_le_uint(self.source)!;
-			uint isize_stored = io::read_le_uint(self.source)!;
+		char[8] footer;
+		if (read_source(self, footer[..])! != 8) return CORRUPT_DATA~;
+		uint crc_stored = ((UIntLE*)&footer[0]).val;
+		uint isize_stored = ((UIntLE*)&footer[4]).val;
 
-			if (crc_stored != self.hasher.final()) return CORRUPT_DATA~;
-			if (isize_stored != (uint)(self.total_out & uint::max)) return CORRUPT_DATA~;
-		}
+		if (crc_stored != self.hasher.final()) return CORRUPT_DATA~;
+		if (isize_stored != (uint)((ulong)self.total_out & uint::max)) return CORRUPT_DATA~;
 
 		self.footer_verified = true;
 
-		alloc::free(self.allocator, self.bit_buf);
 		alloc::free(self.allocator, self.inflater);
 		self.inflater = null;
-		self.bit_buf = null;
 	}
 
+	sz old_unused_pos = self.unused_pos;
 	char[2] magic;
-	sz? next_magic = self.source.read(magic[..]);
-	if (try nm = next_magic && nm == 2)
+	sz? next_magic = read_source(self, magic[..]);
+	if (try nm = next_magic && nm > 0)
 	{
-		if (magic[0] == GZIP_ID1 && magic[1] == GZIP_ID2)
+		if (nm == 2 && magic == { GZIP_ID1, GZIP_ID2 })
 		{
 			self.header_read = false;
 			self.footer_verified = false;
@@ -297,22 +321,39 @@ fn sz? GzipReader.read(&self, char[] bytes) @dynamic
 			self.total_out = 0;
 			self.free_metadata(self.allocator);
 
-			self.source.seek(-2, FROM_CURSOR)!;
+			sz remaining = self.unused_len - self.unused_pos;
+			if (remaining > 0)
+			{
+				mem::move(self.bit_buf + 2, self.bit_buf + self.unused_pos, remaining);
+			}
+			self.bit_buf[0 : 2] = magic[..];
+			self.unused_pos = 0;
+			self.unused_len = 2 + remaining;
 			return self.read(bytes);
 		}
-		self.source.seek(-2, FROM_CURSOR)!;
+
+		sz read_from_buf = self.unused_pos - old_unused_pos;
+		if (read_from_buf > 0)
+		{
+			self.unused_pos -= read_from_buf;
+		}
+		sz read_from_stream = nm - read_from_buf;
+		if (read_from_stream > 0)
+		{
+			(void)self.source.seek(-(long)read_from_stream, FROM_CURSOR);
+		}
 	}
 
 	return 0;
 }
 
-fn void? GzipReader.read_header(&self) @dynamic
+fn void? GzipReader.read_header(&self)
 {
 	ByteWriter h;
 	h.tinit();
 
 	char[GzipHeader::size] h_bytes;
-	sz n = self.source.read(h_bytes[..])!;
+	sz n = read_source(self, h_bytes[..])!;
 	if (n != GzipHeader::size) return IO_ERROR~;
 	h.write(h_bytes[..])!;
 
@@ -324,47 +365,27 @@ fn void? GzipReader.read_header(&self) @dynamic
 
 	if (self.metadata.header.flg.extra)
 	{
-		ushort xlen = io::read_le_ushort(self.source)!;
+		char[2] xlen_bytes;
+		if (read_source(self, xlen_bytes[..])! != 2) return IO_ERROR~;
+		ushort xlen = ((UShortLE*)&xlen_bytes[0]).val;
 		io::write_le_ushort(&h, xlen)!;
 
 		self.metadata.extra = alloc::alloc_array(self.allocator, char, xlen);
-		self.source.read(self.metadata.extra)!;
+		read_source(self, self.metadata.extra)!;
 		h.write(self.metadata.extra)!;
 	}
 
-	if (self.metadata.header.flg.name)
-	{
-		ByteWriter name_bw;
-		name_bw.tinit();
-		while (true)
-		{
-			char c = self.source.read_byte()!;
-			h.write_byte(c)!;
-			if (c == '\0') break;
-			name_bw.write_byte(c)!;
-		}
-		self.metadata.filename = codepage::decode(self.allocator, name_bw.array_view(), CodePage.ISO_8859_1)!;
-	}
+	if (self.metadata.header.flg.name) self.metadata.filename = read_null_terminated(self, &h)!;
 
-	if (self.metadata.header.flg.comment)
-	{
-		ByteWriter comment_bw;
-		comment_bw.tinit();
-		while (true)
-		{
-			char c = self.source.read_byte()!;
-			h.write_byte(c)!;
-			if (c == '\0') break;
-			comment_bw.write_byte(c)!;
-		}
-		self.metadata.comment = codepage::decode(self.allocator, comment_bw.array_view(), CodePage.ISO_8859_1)!;
-	}
+	if (self.metadata.header.flg.comment) self.metadata.comment = read_null_terminated(self, &h)!;
 
 	if (self.metadata.header.flg.hcrc)
 	{
 		uint crc_hash = crc32::hash(h.array_view());
 		ushort crc16 = (ushort)(crc_hash & 0xFFFF);
-		ushort hcrc = io::read_le_ushort(self.source)!;
+		char[2] hcrc_bytes;
+		if (read_source(self, hcrc_bytes[..])! != 2) return CORRUPT_HEADER~;
+		ushort hcrc = ((UShortLE*)&hcrc_bytes[0]).val;
 		if (crc16 != hcrc) return CORRUPT_HEADER~;
 	}
 }
@@ -374,25 +395,42 @@ fn void? GzipReader.close(&self) @dynamic
 	self.free_metadata(self.allocator);
 	if (self.inflater)
 	{
-		alloc::free(self.allocator, self.bit_buf);
 		alloc::free(self.allocator, self.inflater);
 		self.inflater = null;
 	}
-	return;
+	if (self.bit_buf)
+	{
+		alloc::free(self.allocator, self.bit_buf);
+		self.bit_buf = null;
+	}
+	self.source = {};
 }
 
 fn char? GzipReader.read_byte(&self) @dynamic
 {
-	char[1] b;
-	sz n = self.read(b[..])!;
-	if (n == 0) return io::EOF~;
-	return b[0];
+	return io::read_byte_using_read(self);
+}
+
+fn String? read_null_terminated(GzipReader* self, ByteWriter* h) @private
+{
+	ByteWriter bw;
+	bw.tinit();
+	while (true)
+	{
+		char[1] c_buf;
+		if (read_source(self, c_buf[..])! != 1) return IO_ERROR~;
+		char c = c_buf[0];
+		h.write_byte(c)!;
+		if (c == '\0') break;
+		bw.write_byte(c)!;
+	}
+	return codepage::decode(self.allocator, bw.array_view(), ISO_8859_1);
 }
 
 fn void? encode_latin1(OutStream writer, String s)
 {
 	@pool() {
-		writer.write(codepage::encode(tmem, s, CodePage.ISO_8859_1)!)!;
+		writer.write(codepage::encode(tmem, s, ISO_8859_1)!)!;
 		writer.write_byte('\0')!;
 	};
 }

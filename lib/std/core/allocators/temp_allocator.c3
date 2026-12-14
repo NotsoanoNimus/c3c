@@ -1,5 +1,8 @@
-module std::core::mem::allocators @if(!(env::POSIX || env::WIN32) || !$feature(VMEM_TEMP));
+module std::core::mem::allocators @feat(!POSIX & !WIN32, !VMEM_TEMP);
 import std::io, std::math;
+
+<* Enable the Vmem based temp allocator *>
+$featdef VMEM_TEMP;
 
 // This implements the temp allocator.
 // The temp allocator is a specialized allocator only intended for use where
@@ -90,8 +93,6 @@ fn TempAllocator*? TempAllocator.derive_allocator(&self, sz reserve = 0)
 {
 	if (!reserve) reserve = self.reserve_size;
 	sz remaining = self.capacity - self.used;
-	void* mem @noinit;
-	sz size @noinit;
 	if (self.min_size + reserve > remaining)
 	{
 		return self.derived = new_temp_allocator(self.backing_allocator, self.realloc_size, self.reserve_size, self.min_size, self.realloc_size)!;
@@ -99,7 +100,7 @@ fn TempAllocator*? TempAllocator.derive_allocator(&self, sz reserve = 0)
 	sz start = mem::aligned_offset(self.used + reserve, mem::DEFAULT_MEM_ALIGNMENT);
 	void* ptr = &self.data[start];
 	TempAllocator* temp = (TempAllocator*)ptr;
-	$if env::ADDRESS_SANITIZER:
+	$if $feat(ASAN):
         asan::unpoison_memory_region(ptr, TempAllocator::size);
 	$endif
 	temp.last_page = null;
@@ -130,7 +131,7 @@ fn void TempAllocator.reset(&self)
 		temp_allocator_destroy(old);
 	}
 	self.capacity = self.original_capacity;
-	$if env::ADDRESS_SANITIZER:
+	$if $feat(ASAN):
 		asan::poison_memory_region(&self.data[self.used], self.capacity - self.used);
 	$endif
 	self.derived = null;
@@ -159,8 +160,8 @@ fn void temp_allocator_destroy(TempAllocator* self)
 		alloc::free(self.backing_allocator, self);
 		return;
 	}
-	$if env::COMPILER_SAFE_MODE || env::ADDRESS_SANITIZER:
-    	$if env::COMPILER_SAFE_MODE && !env::ADDRESS_SANITIZER:
+	$if env::COMPILER_SAFE_MODE || $feat(ASAN):
+    	$if env::COMPILER_SAFE_MODE && !$feat(ASAN):
     		self.data[0 : self.used] = 0xAA;
 		$else
             asan::poison_memory_region(&self.data[0], self.used);
@@ -199,7 +200,7 @@ fn void*? TempAllocator.resize(&self, void* pointer, sz size, sz alignment) @dyn
 		{
 			chunk.size += diff;
 			self.used += diff;
-			$if env::ADDRESS_SANITIZER:
+			$if $feat(ASAN):
 				if (diff < 0)
 				{
 					asan::poison_memory_region(pointer + chunk.size, -diff);
@@ -218,7 +219,7 @@ fn void*? TempAllocator.resize(&self, void* pointer, sz size, sz alignment) @dyn
 	if (is_realloc_of_last)
 	{
 		self.used = (sz)((iptr)chunk - (iptr)&self.data);
-		$if env::ADDRESS_SANITIZER:
+		$if $feat(ASAN):
 			asan::poison_memory_region(chunk, TempAllocatorChunk::size + chunk.size);
 		$endif
 	}
@@ -242,6 +243,7 @@ fn void*? TempAllocator.acquire(&self, sz size, AllocInitType init_type, sz alig
 		mem = mem::aligned_pointer(mem, alignment);
 	}
 	sz new_usage = (sz)(mem - start_mem) + size;
+	if (new_usage < 0 || new_usage > sz::max / 2) return mem::OUT_OF_MEMORY~;
 
 	// Arena allocation, simple!
 	if (new_usage <= self.capacity)
@@ -328,7 +330,7 @@ fn void*? _realloc_page(TempAllocator* self, TempAllocatorPage* page, sz size, s
 	return data;
 }
 
-module std::core::mem::allocators @if((env::POSIX || env::WIN32) && $feature(VMEM_TEMP));
+module std::core::mem::allocators @feat(POSIX, WIN32) @feat(VMEM_TEMP);
 import std::math;
 
 

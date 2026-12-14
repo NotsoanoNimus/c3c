@@ -1,4 +1,4 @@
-module std::net::os @if(env::WIN32);
+module std::net::os @feat(WIN32);
 import std::os, std::io, libc, std::thread;
 import std::core::mem;
 import std::os::win32;
@@ -16,14 +16,15 @@ const int FIOASYNC = -2147195267;
 
 typedef NativeSocket = inline Win32_SOCKET;
 
-extern fn CInt ioctlsocket(NativeSocket, CLong cmd, CULong *argp);
-extern fn WSAError closesocket(NativeSocket);
+extern fn CInt ioctlsocket(NativeSocket socket, CLong cmd, CULong *argp);
+extern fn WSAError closesocket(NativeSocket socket);
 extern fn NativeSocket socket(AIFamily af, AISockType type, AIProtocol ip_protocol);
-extern fn int connect(NativeSocket, SockAddrPtr address, Socklen_t address_len);
-extern fn int bind(NativeSocket, SockAddrPtr address, Socklen_t address_len);
-extern fn int listen(NativeSocket, int backlog);
-extern fn NativeSocket accept(NativeSocket, SockAddrPtr address, Socklen_t* address_len);
+extern fn int connect(NativeSocket socket, SockAddrPtr address, Socklen_t address_len);
+extern fn int bind(NativeSocket socket, SockAddrPtr address, Socklen_t address_len);
+extern fn int listen(NativeSocket socket, int backlog);
+extern fn NativeSocket accept(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
 extern fn CInt getsockname(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
+extern fn CInt getpeername(NativeSocket socket, SockAddrPtr address, Socklen_t* address_len);
 
 char[408] wsa_data @local;
 int wsa_init @local;
@@ -118,6 +119,11 @@ fn fault convert_error(WSAError error)
 fn fault socket_error()
 {
 	return convert_error(win32::wsaGetLastError());
+}
+
+fn fault connect_error(CInt error)
+{
+	return convert_error((WSAError)error);
 }
 
 const CUShort POLLIN      = win32::POLLIN;

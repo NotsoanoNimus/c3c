@@ -1,4 +1,4 @@
-module std::io::os @if(env::LIBC);
+module std::io::os @feat(LIBC);
 import libc;
 
 <*
@@ -14,6 +14,16 @@ fn void*? native_fopen(String filename, String mode) @inline => @stack_mem(256; 
 	$endif
 	return file ?: file_open_errno()~;
 }
+
+<*
+ @require mode.len > 0
+*>
+fn void*? native_fdopen(Fd fd, String mode) @inline => @stack_mem(256; Allocator smem)
+{
+	void* file = libc::fdopen(fd, mode.zstr_copy(smem));
+	return file ?: file_open_errno()~;
+}
+
 
 fn void? native_remove(String filename) => @stack_mem(256; Allocator smem)
 {
@@ -77,7 +87,7 @@ fn void? native_fputc(CInt c, CFile stream) @inline
 fn sz? native_fread(CFile file, char[] buffer) @inline
 {
 	sz len = (sz)libc::fread(buffer.ptr, 1u, (usz)buffer.len, file);
-	if (!len && buffer.len)
+	if (!len)
 	{
 		if (libc::ferror(file)) return file_open_errno()~;
 	}
@@ -137,26 +147,27 @@ macro fault file_seek_errno() @local
 }
 
 
-struct Utimbuf @if(env::EMSCRIPTEN && !env::WIN32)
+struct Utimbuf @feat(EMSCRIPTEN)
 {
 	long actime;
 	long modtime;
 }
 
-struct Utimbuf @if(!env::EMSCRIPTEN && !env::WIN32)
+struct Utimbuf @feat(!EMSCRIPTEN) @feat(!WIN32)
 {
 	Time_t actime;
 	Time_t modtime;
 }
-extern fn int utime(char* filename, void* times) @if(!env::WIN32);
+extern fn int utime(char* filename, void* times) @feat(!WIN32);
 
-struct FileTime @if(env::WIN32) {
+struct FileTime @feat(WIN32)
+{
 	uint low;
 	uint high;
 }
-extern fn void* create_file_w(WChar* lpFileName, uint dwDesiredAccess, uint dwShareMode, void* lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, void* hTemplateFile) @cname("CreateFileW") @if(env::WIN32);
-extern fn int set_file_time(void* hFile, void* lpCreationTime, void* lpLastAccessTime, void* lpLastWriteTime) @cname("SetFileTime") @if(env::WIN32);
-extern fn int close_handle(void* hObject) @cname("CloseHandle") @if(env::WIN32);
+extern fn void* create_file_w(WChar* lpFileName, uint dwDesiredAccess, uint dwShareMode, void* lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, void* hTemplateFile) @cname("CreateFileW") @feat(WIN32);
+extern fn int set_file_time(void* hFile, void* lpCreationTime, void* lpLastAccessTime, void* lpLastWriteTime) @cname("SetFileTime") @feat(WIN32);
+extern fn int close_handle(void* hObject) @cname("CloseHandle") @feat(WIN32);
 
 fn void? native_set_modified_time(String filename, Time_t time) => @stack_mem(256; Allocator smem)
 {

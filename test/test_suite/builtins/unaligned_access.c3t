@@ -18,59 +18,82 @@ fn int main()
 }
 
 /* #expect: test.ll
-
   store ptr %ptradd9, ptr %i, align 8
   %0 = load ptr, ptr %i, align 8
-  %checknull = icmp eq ptr %0, null
-  %1 = call i1 @llvm.expect.i1(i1 %checknull, i1 false)
-  br i1 %1, label %panic, label %checkok
+  %1 = ptrtoint ptr %0 to i64
+  %checknull = icmp eq i64 %1, 0
+  %2 = and i64 %1, 3
+  %3 = icmp ne i64 %2, 0
+  %4 = or i1 %checknull, %3
+  br i1 %4, label %panic, label %checkok
 
 checkok:                                          ; preds = %entry
-  %2 = ptrtoint ptr %0 to i64
-  %3 = urem i64 %2, 4
-  %4 = icmp ne i64 %3, 0
-  %5 = call i1 @llvm.expect.i1(i1 %4, i1 false)
-  br i1 %5, label %panic10, label %checkok13
+  %5 = load i32, ptr %0, align 4
+  store i32 %5, ptr %z, align 4
+  %6 = load ptr, ptr %i, align 8
+  store ptr %6, ptr %ptr, align 8
+  %7 = load ptr, ptr %ptr, align 8
+  %ne = icmp ne ptr %7, null
+  br i1 %ne, label %assert_ok, label %assert_fail
 
-checkok13:                                        ; preds = %checkok
-  %6 = load i32, ptr %0, align 4
-  store i32 %6, ptr %z, align 4
-  %7 = load ptr, ptr %i, align 8
-  store ptr %7, ptr %ptr, align 8
+assert_fail:                                      ; preds = %checkok
+  call void @std.core.runtime.panics.ref_arg(ptr @.panic_str.3, ptr @.panic_str.1, i32
+  unreachable
+
+assert_ok:                                        ; preds = %checkok
   %8 = load ptr, ptr %ptr, align 8
   %9 = load i32, ptr %8, align 1
   store i32 %9, ptr %z2, align 4
   %10 = load ptr, ptr %i, align 8
-  %checknull14 = icmp eq ptr %10, null
-  %11 = call i1 @llvm.expect.i1(i1 %checknull14, i1 false)
-  br i1 %11, label %panic15, label %checkok16
+  %11 = ptrtoint ptr %10 to i64
+  %checknull10 = icmp eq i64 %11, 0
+  %12 = and i64 %11, 3
+  %13 = icmp ne i64 %12, 0
+  %14 = or i1 %checknull10, %13
+  br i1 %14, label %panic11, label %checkok12
 
-checkok16:                                        ; preds = %checkok13
-  %12 = ptrtoint ptr %10 to i64
-  %13 = urem i64 %12, 4
-  %14 = icmp ne i64 %13, 0
-  %15 = call i1 @llvm.expect.i1(i1 %14, i1 false)
-  br i1 %15, label %panic17, label %checkok24
-
-checkok24:                                        ; preds = %checkok16
+checkok12:                                        ; preds = %assert_ok
   store i32 5, ptr %10, align 4
-  %16 = load ptr, ptr %i, align 8
-  store ptr %16, ptr %ptr25, align 8
-  %17 = load ptr, ptr %ptr25, align 8
+  %15 = load ptr, ptr %i, align 8
+  store ptr %15, ptr %ptr13, align 8
+  %16 = load ptr, ptr %ptr13, align 8
+  %ne14 = icmp ne ptr %16, null
+  br i1 %ne14, label %assert_ok16, label %assert_fail15
+
+assert_fail15:                                    ; preds = %checkok12
+  call void @std.core.runtime.panics.ref_arg(ptr @.panic_str.3, ptr @.panic_str.1, i32
+  unreachable
+
+assert_ok16:                                      ; preds = %checkok12
+  %17 = load ptr, ptr %ptr13, align 8
   store i32 6, ptr %17, align 1
   %18 = load ptr, ptr %i, align 8
-  %checknull26 = icmp eq ptr %18, null
-  %19 = call i1 @llvm.expect.i1(i1 %checknull26, i1 false)
-  br i1 %19, label %panic27, label %checkok28
+  %19 = ptrtoint ptr %18 to i64
+  %checknull17 = icmp eq i64 %19, 0
+  %20 = and i64 %19, 3
+  %21 = icmp ne i64 %20, 0
+  %22 = or i1 %checknull17, %21
+  br i1 %22, label %panic18, label %checkok19
 
-checkok28:                                        ; preds = %checkok24
-  %20 = ptrtoint ptr %18 to i64
-  %21 = urem i64 %20, 4
-  %22 = icmp ne i64 %21, 0
-  %23 = call i1 @llvm.expect.i1(i1 %22, i1 false)
-  br i1 %23, label %panic29, label %checkok36
-
-checkok36:                                        ; preds = %checkok28
-  %24 = load i32, ptr %18, align 4
-  store i32 %24, ptr %y, align 4
+checkok19:                                        ; preds = %assert_ok16
+  %23 = load i32, ptr %18, align 4
+  store i32 %23, ptr %y, align 4
   ret i32 0
+
+panic:                                            ; preds = %entry
+  call void @std.core.runtime.panics.deref.long.long(ptr @.panic_str, ptr @.panic_str.1, i32 9, ptr @.panic_str.2, i64 %1, i64 4) #2
+  unreachable
+
+panic11:                                          ; preds = %assert_ok
+  call void @std.core.runtime.panics.deref.long.long(ptr @.panic_str, ptr @.panic_str.1, i32 11, ptr @.panic_str.2, i64 %11, i64 4) #2
+  unreachable
+
+panic18:                                          ; preds = %assert_ok16
+  call void @std.core.runtime.panics.deref.long.long(ptr @.panic_str, ptr @.panic_str.1, i32 13, ptr @.panic_str.2, i64 %19, i64 4) #2
+  unreachable
+}
+/* #expect: std.core.runtime.panics.ll
+
+c"Dereference of null pointer, '%s' was null.\00"
+c"Unaligned access: ptr %% %s = %s, use mem::load / mem::store for unaligned access.\00"
+define weak void @std.core.runtime.panics.deref.long.long(ptr %0, ptr %1, i32 %2, ptr %3, i64 %4, i64 %5) #0 {

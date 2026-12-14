@@ -102,13 +102,17 @@ static bool add_interface_to_decl_stack(SemaContext *context, Decl *decl)
 
 static bool add_members_to_decl_stack(SemaContext *context, Decl *decl, FindMember find)
 {
-	if (find != FIELDS_ONLY) sema_add_methods_to_decl_stack(context, decl);
+	Decl *original = decl;
 	while (decl->decl_kind == DECL_TYPEDEF)
 	{
 		Type *type = decl->distinct->type->canonical;
 		if (!type_is_user_defined(type)) break;
 		decl = type->decl;
 	}
+
+	bool late_add = original != decl;
+	if (find != FIELDS_ONLY && !late_add) sema_add_methods_to_decl_stack(context, original);
+
 	if (decl->decl_kind == DECL_ENUM)
 	{
 		FOREACH(Decl *, member, decl->enums.parameters) sema_decl_stack_push(member);
@@ -129,6 +133,9 @@ static bool add_members_to_decl_stack(SemaContext *context, Decl *decl, FindMemb
 			sema_decl_stack_push(member);
 		}
 	}
+
+	if (find != FIELDS_ONLY && late_add) sema_add_methods_to_decl_stack(context, original);
+
 	return true;
 }
 
@@ -475,7 +482,7 @@ static bool sema_resolve_path_symbol(SemaContext *context, NameResolve *name_res
 	if (matches_subpath(unit->module->name, path))
 	{
 		// 2. If so try to locally get the symbol.
-		if ((name_resolve->found = module_find_symbol(unit->module, symbol))) return true;
+		if ((name_resolve->found = module_find_symbol(unit->module, symbol))) return true;  // NOLINT
 		name_resolve->path_found = unit->module;
 	}
 
@@ -538,7 +545,7 @@ static bool sema_resolve_no_path_symbol(SemaContext *context, NameResolve *name_
 
 	Decl *decl;
 
-	if ((decl = sema_find_local(context, symbol)))
+	if ((decl = sema_find_local(context, symbol))) // NOLINT
 	{
 		name_resolve->found = decl;
 		return true;
@@ -547,14 +554,14 @@ static bool sema_resolve_no_path_symbol(SemaContext *context, NameResolve *name_
 	CompilationUnit *unit = context->unit;
 
 	// Search in file scope.
-	if ((decl = htable_get(&unit->local_symbols, (void *)symbol)))
+	if ((decl = htable_get(&unit->local_symbols, (void *)symbol))) // NOLINT
 	{
 		name_resolve->found = decl;
 		return true;
 	}
 
 	// Search in the module.
-	if ((decl = module_find_symbol(unit->module, symbol)))
+	if ((decl = module_find_symbol(unit->module, symbol))) // NOLINT
 	{
 		name_resolve->found = decl;
 		return true;
@@ -882,7 +889,6 @@ INLINE bool sema_resolve_symbol_common(SemaContext *context, NameResolve *name_r
 		SEMA_NOTE(found, "'%s' is defined here.", found->name);
 		return false;
 	}
-	if (found->decl_kind != DECL_ALIAS) unit_register_external_symbol(context, found);
 	if (found->is_template)
 	{
 		if (name_resolve->is_parameterized) return true;
@@ -932,9 +938,17 @@ NOT_GENERIC:;
 	if (decl_is_user_defined_type(found)
 		|| (found->decl_kind == DECL_VAR && (found->var.kind == VARDECL_PARAM_CT_TYPE || found->var.kind == VARDECL_LOCAL_CT_TYPE)))
 	{
+		if (name_resolve->is_generic_parent)
+		{
+			RETURN_SEMA_ERROR_AT(name_resolve->loc, "'%s' is not a generic type.", name_resolve->symbol);
+		}
 		RETURN_SEMA_ERROR_AT(name_resolve->loc, "'%s' is not a generic type. Did you want an initializer "
 									   "but forgot () around the type? That is, you typed '%s { ... }' but intended '(%s) { ... }'?",
 									   name_resolve->symbol, name_resolve->symbol, name_resolve->symbol);
+	}
+	if (name_resolve->is_generic_parent)
+	{
+		RETURN_SEMA_ERROR_AT(name_resolve->loc, "'%s' is not a generic symbol.", name_resolve->symbol);
 	}
 	RETURN_SEMA_ERROR_AT(name_resolve->loc, "Found '%s', but it is not generic so the { ... } after looks like a mistake?", found->name);
 
@@ -946,7 +960,7 @@ Decl *sema_find_extension_method_in_list(Decl **extensions, Type *type, const ch
 	FOREACH(Decl *, extension, extensions)
 	{
 		if (extension->name != method_name) continue;
-		if (typeget(extension->func_decl.type_parent) == type) return extension;
+		if (decl_find_method_target(extension)->type->canonical == type) return extension;
 	}
 	return NULL;
 }
@@ -1043,6 +1057,7 @@ bool sema_resolve_type_decl(SemaContext *context, Type *type)
 		case TYPE_OPTIONAL:
 			return sema_resolve_type_decl(context, type->optional);
 		case TYPE_ALIAS:
+			if (!sema_analyse_decl(context, type->decl)) return false;
 			return sema_resolve_type_decl(context, type->canonical);
 		case TYPE_TYPEDEF:
 			if (!sema_analyse_decl(context, type->decl)) return false;
@@ -1051,7 +1066,7 @@ bool sema_resolve_type_decl(SemaContext *context, Type *type)
 			if (!type->function.prototype && type->function.decl->decl_kind == DECL_FNTYPE) return sema_analyse_decl(context, type->function.decl);
 			return decl_ok(type->function.decl);
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 		case TYPE_BITSTRUCT:
@@ -1105,7 +1120,7 @@ Decl *sema_resolve_type_method(SemaContext *context, CanonicalType *type, const 
 			type = type_decl->distinct->type->canonical;
 			goto RETRY;
 		case TYPE_ENUM:
-		case TYPE_CONSTDEF:
+		case TYPE_CONSTSET:
 			type = enum_inner_type(type)->canonical;
 			goto RETRY;
 		default:
@@ -1119,6 +1134,7 @@ Decl *sema_find_template_symbol(SemaContext *context, const char *symbol, Path *
 		.suppress_error = true,
 		.symbol = symbol,
 		.is_parameterized = true,
+		.path = path,
 	};
 	if (!sema_resolve_symbol_common(context, &resolve)) return poisoned_decl;
 	return resolve.found;
@@ -1212,7 +1228,7 @@ Decl *sema_resolve_symbol(SemaContext *context, const char *symbol, Path *path, 
 }
 
 /**
- * Resolves a symbol, return NULL if an error was found (and signalled),
+ * Resolves a symbol, return NULL if an error was found (and signaled),
  * otherwise the decl.
  */
 Decl *sema_resolve_parameterized_symbol(SemaContext *context, const char *symbol, Path *path, SourceLocId loc)
@@ -1222,6 +1238,26 @@ Decl *sema_resolve_parameterized_symbol(SemaContext *context, const char *symbol
 		.loc = loc,
 		.symbol = symbol,
 		.is_parameterized = true
+	};
+	if (!sema_resolve_symbol_common(context, &resolve)) return NULL;
+	Decl *found = resolve.found;
+	ASSERT(found);
+	if (!decl_ok(found)) return NULL;
+	return resolve.found;
+}
+
+/**
+ * Resolves a generic symbol, return NULL if an error was found (and signaled),
+ * otherwise the decl.
+ */
+Decl *sema_resolve_generic_symbol(SemaContext *context, const char *symbol, Path *path, SourceLocId loc)
+{
+	NameResolve resolve = {
+		.path = path,
+		.loc = loc,
+		.symbol = symbol,
+		.is_parameterized = true,
+		.is_generic_parent = true
 	};
 	if (!sema_resolve_symbol_common(context, &resolve)) return NULL;
 	Decl *found = resolve.found;
@@ -1320,7 +1356,7 @@ ADD_VAR:
 }
 
 
-void sema_unwrap_var(SemaContext *context, Decl *decl)
+Decl *sema_unwrap_var(SemaContext *context, Decl *decl)
 {
 	Decl *alias = decl_copy(decl);
 	alias->var.kind = VARDECL_UNWRAPPED;
@@ -1328,6 +1364,7 @@ void sema_unwrap_var(SemaContext *context, Decl *decl)
 	alias->type = alias->type->optional;
 	alias->resolve_status = RESOLVE_DONE;
 	sema_append_local(context, alias);
+	return alias;
 }
 
 void sema_rewrap_var(SemaContext *context, Decl *decl)

@@ -28,7 +28,8 @@ const DEFAULT_WIDTH = 64;
 alias PemHeader = String[2];
 
 <* Specify a set of possible PEM en/decoding faults. *>
-faultdef
+excuse
+{
 	BODY_REQUIRED,   // encoding: no body given (or too few of them)
 	HEADERS_REQUIRED,   // encoding: no headers given (or too few of them)
 	HEADER_KEY_REQUIRED,   // encoding: blank header keys are not allowed
@@ -47,8 +48,7 @@ faultdef
 	MISSING_POST_EB,   // decoding: no post-EB was found to close off the PEM
 	MISSING_TAG,   // decoding: no tag was defined or parsed from the EB
 	TAG_REQUIRED,   // encoding: no/empty tag given (or too few of them)
-;
-
+}
 
 <* Represents a PEM object in memory, with a reference to the body data, tag value, and optional headers. *>
 struct Pem
@@ -218,8 +218,8 @@ fn Pem? _decode_single(Allocator allocator, String[]* lines_io) @local
 	if (post_tag.len != tag.len || post_tag != tag) return MISMATCHED_TAG~;
 
 	// Now that the inner portion is decapsulated, tag is, strip off the boundaries.
-	*lines_io = lines[endl+1..];   // update the iterated slice of lines from the calling context - see: `decode`
-	lines = lines[1:endl-1];
+	*lines_io = lines[endl + 1..];   // update the iterated slice of lines from the calling context - see: `decode`
+	lines = lines[1:endl - 1];
 
 	if (!lines) return MISSING_BODY~;
 

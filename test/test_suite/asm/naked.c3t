@@ -2,7 +2,7 @@
 module testing;
 
 fn void start() @export("_start") @naked @nostrip {
-        asm {
+        asm @align {
                 movq $rax, 0x3c;
                 movq $rdi, 42;
                 syscall;
@@ -26,3 +26,4 @@ entry:
   unreachable
 }
 
+attributes #0 = { naked nounwind uwtable "no-stack-arg-probe" "no-trapping-math"="true" }

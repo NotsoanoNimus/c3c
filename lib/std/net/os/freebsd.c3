@@ -1,4 +1,4 @@
-module std::net::os @if(env::FREEBSD);
+module std::net::os @feat(FREEBSD);
 import libc;
 
 // all of this, see FreeBSD /usr/include/sys/socket.h
@@ -117,7 +117,7 @@ const AIFamily PLATFORM_AF_INET6_SDP		= (AIFamily)42;		// OFED Socket Direct Pro
 const AIFamily PLATFORM_AF_HYPERV			= (AIFamily)43;		// HyperV sockets
 const AIFamily PLATFORM_AF_DIVERT			= (AIFamily)44;		// divert(4)
 const AIFamily PLATFORM_AF_IPFWLOG			= (AIFamily)46;
-const AIFamily PLATFORM_AF_MAX				= (AIFamily)46;
+const AIFamily PLATFORM_AF_MAX				= (AIFamily)47;
 
 const int SOCK_MAXADDRLEN = 255;	// longest possible addresses
 
@@ -203,4 +203,4 @@ const CInt MSG_WAITFORONE		= 0x00080000;	// for recvmmsg()
 const CInt MSG_CMSG_CLOFORK		= 0x00400000;	// make received fds close-on-fork 
 
 
-const PLATFORM_O_NONBLOCK = SOCK_NONBLOCK;
+const PLATFORM_O_NONBLOCK = 0x04;

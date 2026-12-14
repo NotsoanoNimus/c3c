@@ -17,13 +17,16 @@ static inline Decl *parse_enum_declaration(ParseContext *c);
 static inline Decl *parse_func_definition(ParseContext *c, FunctionParse parse_kind);
 static inline bool parse_bitstruct_body(ParseContext *c, Decl *decl);
 static inline bool parse_enum_param_list(ParseContext *c, Decl*** parameters_ref);
+static inline Path *parse_module_path(ParseContext *c);
 static Decl *parse_ct_include(ParseContext *c);
 static Decl *parse_exec(ParseContext *c);
 static bool parse_attributes_for_global(ParseContext *c, Decl *decl);
+static bool consume_type_name(ParseContext *c, const char* type);
 INLINE bool parse_decl_initializer(ParseContext *c, Decl *decl);
 INLINE Decl *decl_new_var_current(ParseContext *c, TypeInfo *type, VarDeclKind kind);
 static bool parse_contracts(ParseContext *c, ContractDescription *contracts_ref);
 static DeclId decl_from_contract_description(ContractDescription *description);
+static inline bool parse_contract_param_name(ParseContext *c, const char **name_ref);
 
 INLINE Decl *decl_new_var_current(ParseContext *c, TypeInfo *type, VarDeclKind kind)
 {
@@ -52,12 +55,14 @@ void recover_top_level(ParseContext *c)
 			case TOKEN_ALIAS:
 			case TOKEN_TYPEDEF:
 			case TOKEN_ATTRDEF:
+			case TOKEN_ATTRMACRO:
 			case TOKEN_FAULTDEF:
 				return;
 			case TOKEN_CONST:
 			case TOKEN_ASM:
 			case TOKEN_CT_ASSERT:
 			case TOKEN_CT_ERROR:
+			case TOKEN_CT_FEATDEF:
 			case TOKEN_DOCS_START:
 			case TOKEN_CT_IDENT:
 			case TOKEN_CT_IF:
@@ -86,7 +91,6 @@ INLINE bool parse_decl_initializer(ParseContext *c, Decl *decl)
 	return true;
 }
 
-
 // --- Parse paths
 
 /**
@@ -100,7 +104,7 @@ static inline Path *parse_module_path(ParseContext *c)
 	ASSERT(tok_is(c, TOKEN_IDENT));
 	scratch_buffer_clear();
 	SourceLoc span = c->span;
-	int max_exceeded = 0;
+	size_t max_exceeded = 0;
 	while (1)
 	{
 		const char *string = symstr(c);
@@ -122,7 +126,8 @@ static inline Path *parse_module_path(ParseContext *c)
 		}
 		if (len > MAX_MODULE_NAME)
 		{
-			PRINT_ERROR_LAST("The module name is too long, it's %d characters (%d more than the maximum allowed %d characters).", (int)len, (int)len - MAX_MODULE_NAME, MAX_MODULE_NAME);
+			PRINT_ERROR_LAST("The module name is too long, it's %d characters (%d more than the maximum allowed %d characters).",
+				(int)len, (int)len - MAX_MODULE_NAME, MAX_MODULE_NAME);
 			return NULL;
 		}
 		if (max_exceeded)
@@ -132,9 +137,9 @@ static inline Path *parse_module_path(ParseContext *c)
 		else
 		{
 			scratch_buffer_append(string);
-			if (scratch_buffer.len > MAX_MODULE_PATH)
+			if (scratch_buffer_len() > MAX_MODULE_PATH)
 			{
-				max_exceeded = scratch_buffer.len;
+				max_exceeded = scratch_buffer_len();
 			}
 		}
 		if (!try_consume(c, TOKEN_SCOPE))
@@ -157,36 +162,35 @@ static inline Path *parse_module_path(ParseContext *c)
 		SourceLoc loc_start = extend_loc_with_token(&span, &c->prev_span);
 		print_error_at_loc(&loc_start, "The full module path is too long, it's %lld characters (%lld more than the maximum allowed %lld characters).", (long long int)max_exceeded, (long long int)max_exceeded - MAX_MODULE_PATH, (long long int)MAX_MODULE_PATH);
 	}
-	return path_create_from_string(scratch_buffer_to_string(), scratch_buffer.len, make_loc(span));
+	return path_create_from_string(scratch_buffer_to_string(), scratch_buffer_len(), make_loc(span));
 }
 
 
 // --- Parse import and module
 
-
-static int generic_id = 1;
+/*
+ * We need to unify generic declarations using the parameter names, so that
+ * "struct Foo <Type> { ... }" and "const int ABC <Type> = Type::size" are unified.
+ */
 static inline void unify_generic_decl(CompilationUnit *unit, Decl *decl)
 {
-	unsigned params = vec_size(decl->generic_decl.parameters);
+	int params = vec_size(decl->generic_decl.parameters);
 	FOREACH(Decl *, d, unit->module->generic_sections)
 	{
-		unsigned candidate_params = vec_size(d->generic_decl.parameters);
+		int candidate_params = vec_size(d->generic_decl.parameters);
 		if (candidate_params != params) continue;
-		for (unsigned i = 0; i < params; i++)
+		for (int i = 0; i < params; i++)
 		{
-			if (d->generic_decl.parameters[i] != decl->generic_decl.parameters[i])
-			{
-				goto NEXT;
-			}
+			if (d->generic_decl.parameters[i] != decl->generic_decl.parameters[i]) goto ON_MISMATCH;
 		}
 		decl->generic_decl.id = d->generic_decl.id;
 		return;
-NEXT:;
+ON_MISMATCH:;
 	}
-	decl->generic_decl.id = generic_id++;
+	decl->generic_decl.id = ++compiler.context.generic_id_counter;
 }
 
-bool parse_attach_contracts(Decl *generics, ContractDescription *contracts)
+static bool parse_attach_contracts(Decl *generics, ContractDescription *contracts)
 {
 	if (!generics)
 	{
@@ -197,18 +201,32 @@ bool parse_attach_contracts(Decl *generics, ContractDescription *contracts)
 		}
 		return true;
 	}
+
 	if (contracts->first_non_require)
 	{
 		print_error_at(contracts->first_non_require, "Invalid constraint - only '@require' is valid for generic declarations and modules.");
 		return false;
 	}
+	if (contracts->first_variable_require)
+	{
+		print_error_at(contracts->first_variable_require, "Invalid constraint - '@require' with variable references is only valid for functions, macros and function types.");
+		return false;
+	}
 	FOREACH(Expr *, e, contracts->requires) vec_add(generics->generic_decl.requires, e);
 	return true;
 }
+
+/*
+ * Add the generic declaration to the current unit, the module and unify it's id.
+ */
 void parse_attach_generics(ParseContext *c, Decl *generic_decl)
 {
+	ASSERT_SPAN(generic_decl, generic_decl->decl_kind == DECL_GENERIC);
+	// Add to unit's generics
 	vec_add(c->unit->generic_decls, generic_decl);
+	// Unify it with other declarations of the same
 	unify_generic_decl(c->unit, generic_decl);
+	// Add to all the generic sections of the module
 	vec_add(c->unit->module->generic_sections, generic_decl);
 }
 
@@ -223,6 +241,7 @@ bool parse_module(ParseContext *c)
 		RETURN_PRINT_ERROR_HERE("'module' should be followed by a plain identifier, not a string. Did you accidentally put the module name between \"\"?");
 	}
 
+	// Give some good error message:
 	if (!tok_is(c, TOKEN_IDENT))
 	{
 		if (token_is_keyword_ident(c->tok))
@@ -237,10 +256,10 @@ bool parse_module(ParseContext *c)
 	}
 
 	Path *path = parse_module_path(c);
-
 	// Expect the module name
 	if (!path)
 	{
+		// Create a fake path to continue
 		path = CALLOCS(Path);
 		path->len = (unsigned)strlen("#invalid");
 		path->module = "#invalid";
@@ -250,22 +269,29 @@ bool parse_module(ParseContext *c)
 		return false;
 	}
 
-	// Is this a generic module?
 	if (!context_set_module(c, path)) return false;
 	Visibility visibility = VISIBLE_PUBLIC;
 	bool weak = false;
 	Attr** attrs = NULL;
-	bool is_cond = false;
+	bool is_cond, is_feat_cond;
 
+	// Is generic attached?
 	ASSIGN_DECL_OR_RET(Decl *generic_decl, parse_generic_decl(c), false);
 
-	if (!parse_attributes(c, &attrs, &visibility, NULL, &is_cond, NULL, &weak)) return false;
+	// Parse the attributes
+	if (!parse_attributes(c, &attrs, &visibility, NULL, &is_cond, NULL, &weak, &is_feat_cond)) return false;
+
+	// Attach contracts to the generics
 	if (!parse_attach_contracts(generic_decl, &c->contracts)) return false;
+
+	// Attach generics if they exist
 	if (generic_decl)
 	{
 		parse_attach_generics(c, generic_decl);
 		c->unit->default_generic_section = generic_decl;
 	}
+
+	// Pre-parse attributes
 	FOREACH(Attr *, attr, attrs)
 	{
 		if (attr->is_custom) RETURN_PRINT_ERROR_AT(false, attr, "Custom attributes cannot be used with 'module'.");
@@ -273,11 +299,14 @@ bool parse_module(ParseContext *c)
 		{
 			case ATTRIBUTE_LINK:
 			{
-				unsigned args = vec_size(attr->exprs);
+				int args = vec_size(attr->exprs);
 				if (args < 1) RETURN_PRINT_ERROR_AT(false, attr, "'@link' needs at least 1 argument.");
 				vec_add(c->unit->attr_links, attr);
 				continue;
 			}
+			case ATTRIBUTE_FEAT:
+				vec_add(c->unit->feat_attributes, attr);
+				continue;
 			case ATTRIBUTE_IF:
 				if (c->unit->if_attr) RETURN_PRINT_ERROR_AT(false, attr, "'@if' appeared more than once.");
 				c->unit->if_attr = attr;
@@ -291,7 +320,9 @@ bool parse_module(ParseContext *c)
 			case ATTRIBUTE_EXPORT:
 				if (attr->exprs) RETURN_PRINT_ERROR_AT(false, attr, "Expected no arguments to '@export'");
 				if (c->unit->export_by_default)
+				{
 					RETURN_PRINT_ERROR_AT(false, attr, "'@export' appeared more than once.");
+				}
 				c->unit->export_by_default = true;
 				continue;
 			case ATTRIBUTE_CNAME:
@@ -321,7 +352,6 @@ bool parse_module(ParseContext *c)
 	CONSUME_EOS_OR_RET(false);
 	return true;
 }
-
 
 static bool consume_type_name(ParseContext *c, const char* type)
 {
@@ -375,7 +405,7 @@ bool parse_path_prefix(ParseContext *c, Path** path_ref)
 	{
 		RETURN_PRINT_ERROR_AT(false, path, "A module name was expected here.");
 	}
-	path->len = scratch_buffer.len;
+	path->len = scratch_buffer_len();
 	*path_ref = path;
 	return true;
 }
@@ -399,7 +429,6 @@ bool parse_path_prefix(ParseContext *c, Path** path_ref)
  *		| FLOAT
  *		| DOUBLE
  *		| FLOAT16
- *		| FLOAT128
  *		| TYPE_IDENT
  *		| path_prefix TYPE_IDENT
  *		| CT_TYPE_IDENT
@@ -643,12 +672,16 @@ static inline TypeInfo *parse_type_with_base_maybe_generic(ParseContext *c, Type
 							break;
 						}
 					}
+					RANGE_EXTEND_PREV(type_info);
 					if (type_info->resolve_status == RESOLVE_DONE)
 					{
+						if (type_info->type == type_untypedlist)
+						{
+							RETURN_PRINT_ERROR_AT(poisoned_type_info, type_info, "It's not possible to create a pointer to an untyped list.");
+						}
 						ASSERT(type_info->type);
 						type_info->type = type_get_ptr(type_info->type);
 					}
-					RANGE_EXTEND_PREV(type_info);
 					break;
 				}
 				break;
@@ -780,7 +813,7 @@ TypeInfo *parse_optional_type(ParseContext *c)
 	return parse_optional_type_maybe_generic(c, true);
 }
 
-TypeInfo *parse_optional_type_no_generic(ParseContext *c)
+static TypeInfo *parse_optional_type_no_generic(ParseContext *c)
 {
 	return parse_optional_type_maybe_generic(c, false);
 }
@@ -795,7 +828,7 @@ TypeInfo *parse_optional_type_no_generic(ParseContext *c)
  * @param interfaces_ref the list to add interfaces to
  * @return false if the parsing failed
  */
-bool parse_interface_impls(ParseContext *c, TypeInfo ***interfaces_ref)
+static bool parse_interface_impls(ParseContext *c, TypeInfo ***interfaces_ref)
 {
 	if (!try_consume(c, TOKEN_LPAREN)) return true;
 	TypeInfo **interfaces = NULL;
@@ -841,8 +874,10 @@ Decl *parse_local_decl_after_type(ParseContext *c, TypeInfo *type)
 	advance(c);
 
 	bool is_cond;
-	if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local variables", NULL)) return poisoned_decl;
+	bool is_feat_cond;
+	if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local variables", NULL, &is_feat_cond)) return poisoned_decl;
 	decl->is_cond = is_cond;
+	decl->is_feat_cond = is_feat_cond;
 	if (tok_is(c, TOKEN_EQ))
 	{
 		if (!decl)
@@ -921,9 +956,10 @@ Decl *parse_const_declaration(ParseContext *c, bool is_global, bool is_extern)
 	}
 	else
 	{
-		bool is_cond;
-		if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL)) return poisoned_decl;
+		bool is_cond, is_feat_cond;
+		if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL, &is_feat_cond)) return poisoned_decl;
 		decl->is_cond = is_cond;
+		decl->is_feat_cond = is_feat_cond;
 	}
 
 	if (is_extern) return decl;
@@ -940,10 +976,10 @@ Decl *parse_const_declaration(ParseContext *c, bool is_global, bool is_extern)
 Decl *parse_var_decl(ParseContext *c)
 {
 	// CT variants will naturally be macro only, for runtime variables it is enforced in the semantic
-	// analyser. The runtime variables must have an initializer unlike the CT ones.
+	// analyzer. The runtime variables must have an initializer unlike the CT ones.
 	advance_and_verify(c, TOKEN_VAR);
 	Decl *decl;
-	bool is_cond;
+	bool is_cond, is_feat_cond;
 	SourceLoc loc;
 	switch (c->tok)
 	{
@@ -953,8 +989,9 @@ Decl *parse_var_decl(ParseContext *c)
 		case TOKEN_IDENT:
 			decl = decl_new_var_current(c, NULL, VARDECL_LOCAL);
 			advance(c);
-			if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL)) return poisoned_decl;
+			if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL, &is_feat_cond)) return poisoned_decl;
 			decl->is_cond = is_cond;
+			decl->is_feat_cond = is_feat_cond;
 			if (!tok_is(c, TOKEN_EQ))
 			{
 				PRINT_ERROR_HERE("'var' must always have an initial value, or the type cannot be inferred.");
@@ -968,8 +1005,8 @@ Decl *parse_var_decl(ParseContext *c)
 			decl = decl_new_var_current(c, NULL, c->tok == TOKEN_CT_IDENT ? VARDECL_LOCAL_CT : VARDECL_LOCAL_CT_TYPE);
 			advance(c);
 			loc = c->span;
-			if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL)) return poisoned_decl;
-			if (is_cond || decl->attributes)
+			if (!parse_attributes(c, &decl->attributes, NULL, NULL, &is_cond, "on local declarations", NULL, &is_feat_cond)) return poisoned_decl;
+			if (is_cond || is_feat_cond || decl->attributes)
 			{
 				print_error_at_loc(&loc, "Attributes are not allowed on compile time variables.");
 				return poisoned_decl;
@@ -1168,6 +1205,7 @@ bool parse_attribute(ParseContext *c, Attr **attribute_ref, bool expect_eos)
 						expr = parse_overload_from_token(c, c->tok);
 						break;
 					}
+					if (c->lexer.token_type != TOKEN_LBRACKET) goto PARSE_EXPR;
 					// &[]
 					expr = EXPR_NEW_TOKEN(EXPR_OPERATOR_CHARS);
 					expr->resolve_status = RESOLVE_DONE;
@@ -1193,6 +1231,7 @@ bool parse_attribute(ParseContext *c, Attr **attribute_ref, bool expect_eos)
 					RETURN_PRINT_ERROR_HERE("For comparisons, use '<' and '==', other comparison operations will be derived from those.");
 				case TOKEN_PLUSPLUS:
 				case TOKEN_MINUSMINUS:
+					if (!next_is_rparen) goto PARSE_EXPR;
 					RETURN_PRINT_ERROR_HERE("Increment and decrement operators '++' and '--' cannot be directly overloaded, use '+=' and '-=' instead.");
 				case TOKEN_DOT:
 					RETURN_PRINT_ERROR_HERE("You cannot overload '.'.");
@@ -1229,12 +1268,12 @@ static bool parse_attributes_for_global(ParseContext *c, Decl *decl)
 	}
 	decl->is_export = c->unit->export_by_default;
 	bool is_builtin = false;
-	bool is_cond;
+	bool is_cond, is_feat_cond;
 	bool can_be_generic = decl_inherits_module_generic(decl);
 	ASSIGN_DECL_OR_RET(Decl *generics, parse_generic_decl(c), false);
 	bool is_method = decl_is_fn_macro(decl) && decl->func_decl.type_parent;
 	bool is_enum_const = decl->decl_kind == DECL_ENUM_CONSTANT;
-	if (!parse_attributes(c, &decl->attributes, is_enum_const ? NULL : &visibility, decl_needs_prefix(decl) ? &is_builtin : NULL, &is_cond, is_method ? "for method declarations" : NULL, &is_weak)) return false;
+	if (!parse_attributes(c, &decl->attributes, is_enum_const ? NULL : &visibility, decl_needs_prefix(decl) ? &is_builtin : NULL, &is_cond, is_method ? "for method declarations" : NULL, &is_weak, &is_feat_cond)) return false;
 	if (generics)
 	{
 		if (!can_be_generic)
@@ -1254,6 +1293,7 @@ static bool parse_attributes_for_global(ParseContext *c, Decl *decl)
 		decl->is_template = true;
 	}
 	decl->is_cond = is_cond;
+	decl->is_feat_cond = is_feat_cond;
 	if (is_weak)
 	{
 		decl->is_weak_link = true;
@@ -1283,17 +1323,19 @@ static inline bool warn_method_visibility(Attr *attr, const char *mod, const cha
 	}
 }
 
+
 static inline bool parse_attribute_list(ParseContext *c, Attr ***attributes_ref, Visibility *visibility_ref, bool *builtin_ref, bool *cond_ref, bool use_comma, const char *reject_visibility, bool
-                                        *weak_ref)
+                                        *weak_ref, bool *feat_cond_ref)
 {
 	Visibility visibility = -1; // NOLINT
 	if (cond_ref) *cond_ref = false;
+	if (feat_cond_ref) *feat_cond_ref = false;
 	while (1)
 	{
 		Attr *attr;
 		if (!parse_attribute(c, &attr, false)) return false;
 		if (!attr) return true;
-		Visibility parsed_visibility = -1; // NOLINT
+		Visibility parsed_visibility = (Visibility)-1; // NOLINT
 		if (!attr->is_custom)
 		{
 			// This is important: if we would allow user defined attributes,
@@ -1342,6 +1384,10 @@ static inline bool parse_attribute_list(ParseContext *c, Attr ***attributes_ref,
 				case ATTRIBUTE_BUILTIN:
 					parsed_builtin = true;
 					break;
+				case ATTRIBUTE_FEAT:
+					if (!feat_cond_ref) RETURN_PRINT_ERROR_AT(false, attr, "'%s' cannot be used here.", attr->name);
+					*feat_cond_ref = true;
+					break;
 				case ATTRIBUTE_IF:
 					if (!cond_ref) RETURN_PRINT_ERROR_AT(false, attr, "'%s' cannot be used here.", attr->name);
 					*cond_ref = true;
@@ -1355,14 +1401,14 @@ static inline bool parse_attribute_list(ParseContext *c, Attr ***attributes_ref,
 				*builtin_ref = true;
 				continue;
 			}
-			if (parsed_visibility != -1)
+			if (parsed_visibility != (Visibility)-1)
 			{
 				if (!visibility_ref) RETURN_PRINT_ERROR_AT(false, attr, "'%s' cannot be used here.", attr->name);
-				if (visibility != -1) RETURN_PRINT_ERROR_AT(false, attr, "Only a single visibility attribute may be added.");
+				if (visibility != (Visibility)-1) RETURN_PRINT_ERROR_AT(false, attr, "Only a single visibility attribute may be added.");
 				*visibility_ref = visibility = parsed_visibility;
 				continue;
 			}
-			if (attr->attr_kind == ATTRIBUTE_TAG) goto ADD;
+			if (attr->attr_kind == ATTRIBUTE_TAG || attr->attr_kind == ATTRIBUTE_FEAT) goto ADD;
 		}
 		const char *name = attr->name;
 		FOREACH(Attr *, other_attr, *attributes_ref)
@@ -1380,7 +1426,11 @@ Decl *parse_generic_decl(ParseContext *c)
 {
 	SourceLoc start = c->span;
 	if (!try_consume(c, TOKEN_LESS)) return NULL;
-	if (try_consume(c, TOKEN_GREATER)) RETURN_PRINT_ERROR_HERE("The generic parameter list cannot be empty, it needs at least one element.");
+	if (try_consume(c, TOKEN_GREATER)) 
+	{
+		PRINT_ERROR_HERE("The generic parameter list cannot be empty, it needs at least one element.");
+		return poisoned_decl;
+	}	
 
 	const char **tokens = NULL;
 
@@ -1410,7 +1460,7 @@ Decl *parse_generic_decl(ParseContext *c)
 		advance(c);
 		if (!try_consume(c, TOKEN_COMMA))
 		{
-			if (!consume(c, TOKEN_GREATER, "Expected '>'.")) return false;
+			if (!consume(c, TOKEN_GREATER, "Expected '>'.")) return poisoned_decl;
 			Decl *decl = decl_new_loc(DECL_GENERIC, "", extend_loc_with_token(&start, &c->prev_span));
 			decl->generic_decl.parameters = tokens;
 			return decl;
@@ -1426,9 +1476,9 @@ Decl *parse_generic_decl(ParseContext *c)
  * @return true if parsing succeeded, false if recovery is needed
  */
 bool parse_attributes(ParseContext *c, Attr ***attributes_ref, Visibility *visibility_ref, bool *builtin_ref, bool *cond_ref, const char *reject_visibility, bool
-                      *weak_ref)
+                      *weak_ref, bool *feat_cond_ref)
 {
-	return parse_attribute_list(c, attributes_ref, visibility_ref, builtin_ref, cond_ref, false, reject_visibility, weak_ref);
+	return parse_attribute_list(c, attributes_ref, visibility_ref, builtin_ref, cond_ref, false, reject_visibility, weak_ref, feat_cond_ref);
 }
 
 /**
@@ -1521,7 +1571,7 @@ static inline Decl *parse_global_declaration(ParseContext *c)
 			d->attributes = copy_attributes_single(attributes);
 		}
 	}
-	int generics_id = decl->is_template ? decl->generic_id : -1;
+	int generics_id = decl->is_template ? (int)decl->generic_id : -1;
 	if (generics_id > -1)
 	{
 		FOREACH(Decl *, d, decls)
@@ -1563,7 +1613,7 @@ static inline bool parse_enum_param_decl(ParseContext *c, Decl*** parameters)
 		if (token_is_some_ident(c->tok)) RETURN_PRINT_ERROR_HERE("Expected a name starting with a lower-case letter.");
 		RETURN_PRINT_ERROR_HERE("Expected a member name here.");
 	}
-	if (!parse_attributes(c, &param->attributes, NULL, NULL, NULL, "on parameter declarations", NULL)) return false;
+	if (!parse_attributes(c, &param->attributes, NULL, NULL, NULL, "on parameter declarations", NULL, NULL)) return false;
 	vec_add(*parameters, param);
 	RANGE_EXTEND_PREV(param);
 	return true;
@@ -1623,24 +1673,21 @@ bool parse_parameters(ParseContext *c, Decl ***params_ref, Variadic *variadic, i
 			// In the future maybe this
 			if (!is_end_of_param_list(c) && !tok_is(c, TOKEN_COMMA))
 			{
-				PRINT_ERROR_HERE("Expected ')' here.");
-				return false;
+				RETURN_PRINT_ERROR_HERE("Expected ')' here.");
 			}
 			// Variadics might not be allowed
 			if (!variadic)
 			{
-				PRINT_ERROR_LAST("Variadic parameters are not allowed.");
-				return false;
+				RETURN_PRINT_ERROR_LAST("Variadic parameters are not allowed.");
 			}
 			// Check that we only have one variadic parameter.
 			if (var_arg_found)
 			{
-				PRINT_ERROR_LAST("Only a single variadic parameter is allowed.");
-				return false;
+				RETURN_PRINT_ERROR_LAST("Only a single variadic parameter is allowed.");
 			}
 			// Set the variadic type and insert a dummy argument.
 			*variadic = VARIADIC_RAW;
-			*vararg_index_ref = (int)vec_size(params);
+			*vararg_index_ref = vec_size(params);
 			var_arg_found = true;
 			vec_add(params, NULL);
 			if (!try_consume(c, TOKEN_COMMA)) break;
@@ -1683,8 +1730,7 @@ bool parse_parameters(ParseContext *c, Decl ***params_ref, Variadic *variadic, i
 			case TOKEN_CONST_IDENT:
 			case TOKEN_CT_CONST_IDENT:
 				// We reserve upper case constants for globals.
-				PRINT_ERROR_HERE("Parameter names may not be all uppercase.");
-				return false;
+				RETURN_PRINT_ERROR_HERE("Parameter names may not be all uppercase.");
 			case TOKEN_CT_IDENT:
 				// ct_var $foo
 				name = symstr(c);
@@ -1704,8 +1750,7 @@ CHECK_ELLIPSIS:
 					// Did we get Foo... foo...
 					if (ellipsis)
 					{
-						PRINT_ERROR_LAST("Unexpected '...' following a vararg declaration.");
-						return false;
+						RETURN_PRINT_ERROR_LAST("Unexpected '...' following a vararg declaration.");
 					}
 					ellipsis = true;
 					if (!variadic)
@@ -1717,13 +1762,11 @@ CHECK_ELLIPSIS:
 					// Did we get Foo foo...? If so then that's an error.
 					if (type)
 					{
-						PRINT_ERROR_LAST("For typed vaargs '...', needs to appear after the type.");
-						return false;
+						RETURN_PRINT_ERROR_LAST("For typed vaargs '...', needs to appear after the type.");
 					}
 					if (param_kind == VARDECL_PARAM_CT)
 					{
-						PRINT_ERROR_LAST("Untyped constant vaargs are not supported. Use raw macro vaargs instead.");
-						return false;
+						RETURN_PRINT_ERROR_LAST("Untyped constant vaargs are not supported. Use raw macro vaargs instead.");
 					}
 					if (var_arg_found)
 					{
@@ -1743,19 +1786,16 @@ CHECK_ELLIPSIS:
 				name = symstr(c);
 				if (!try_consume(c, TOKEN_IDENT))
 				{
-					PRINT_ERROR_HERE("A regular variable name, e.g. 'foo' was expected after the '&'.");
-					return false;
+					RETURN_PRINT_ERROR_HERE("A regular variable name, e.g. 'foo' was expected after the '&'.");
 				}
 				if (vec_size(params) > 0)
 				{
-					PRINT_ERROR_HERE("Only the first parameter may be a self parameter using '&'.");
-					return false;
+					RETURN_PRINT_ERROR_HERE("Only the first parameter may be a self parameter using '&'.");
 				}
 				// This will catch Type... &foo and &foo..., neither is allowed.
 				if (ellipsis || tok_is(c, TOKEN_ELLIPSIS))
 				{
-					PRINT_ERROR_LAST("'&foo' parameters may not be followed by '...’");
-					return false;
+					RETURN_PRINT_ERROR_LAST("'&foo' parameters may not be followed by '...’");
 				}
 
 				// Span includes the "&"
@@ -1769,8 +1809,7 @@ CHECK_ELLIPSIS:
 				advance_and_verify(c, TOKEN_HASH_IDENT);
 				if (ellipsis || tok_is(c, TOKEN_ELLIPSIS))
 				{
-					PRINT_ERROR_LAST("Expression parameters may not be vaargs, use untyped macro vaargs '...' instead.");
-					return false;
+					RETURN_PRINT_ERROR_LAST("Expression parameters may not be vaargs, use untyped macro vaargs '...' instead.");
 				}
 				param_kind = VARDECL_PARAM_EXPR;
 				break;
@@ -1780,8 +1819,7 @@ CHECK_ELLIPSIS:
 				advance_and_verify(c, TOKEN_CT_TYPE_IDENT);
 				if (ellipsis || tok_is(c, TOKEN_ELLIPSIS))
 				{
-					PRINT_ERROR_LAST("Expression parameters may not be vaargs, use untyped macro vaargs '...' instead.");
-					return false;
+					RETURN_PRINT_ERROR_LAST("Expression parameters may not be vaargs, use untyped macro vaargs '...' instead.");
 				}
 				param_kind = VARDECL_PARAM_CT_TYPE;
 				break;
@@ -1822,7 +1860,7 @@ CHECK_ELLIPSIS:
 		Decl *param = decl_new_var_loc(name, &loc, type, param_kind);
 		param->var.type_info = type ? type_infoid(type) : 0;
 		param->var.self_addr = ref;
-		if (!parse_attributes(c, &param->attributes, NULL, NULL, NULL, "on parameters", NULL)) return false;
+		if (!parse_attributes(c, &param->attributes, NULL, NULL, NULL, "on parameters", NULL, NULL)) return false;
 		if (!no_name)
 		{
 			if (try_consume(c, TOKEN_EQ))
@@ -1831,14 +1869,13 @@ CHECK_ELLIPSIS:
 				{
 					if (parse_kind != PARAM_PARSE_MACRO)
 					{
-						PRINT_ERROR_HERE("Optional arguments with '...' is only allowed as macro arguments.");
-						return poisoned_decl;
+						RETURN_PRINT_ERROR_HERE("Optional arguments with '...' is only allowed as macro arguments.");
 					}
 					param->var.no_init = true;
 				}
 				else
 				{
-					if (!parse_decl_initializer(c, param)) return poisoned_decl;
+					if (!parse_decl_initializer(c, param)) return false;
 				}
 			}
 		}
@@ -1846,15 +1883,14 @@ CHECK_ELLIPSIS:
 		{
 			var_arg_found = true;
 			param->var.vararg = ellipsis;
-			*vararg_index_ref = (int)vec_size(params);
+			*vararg_index_ref = vec_size(params);
 		}
 		vec_add(params, param);
 		if (!try_consume(c, TOKEN_COMMA)) break;
 	}
 	if (tok_is(c, TOKEN_LBRACE) || tok_is(c, TOKEN_STAR) || tok_is(c, TOKEN_LBRACKET))
 	{
-		PRINT_ERROR_LAST("Expected the name of a type here. ('%s' in a parameter list must follow a type).", token_type_to_string(c->tok));
-		return false;
+		RETURN_PRINT_ERROR_LAST("Expected the name of a type here. ('%s' in a parameter list must follow a type).", token_type_to_string(c->tok));
 	}
 
 	*params_ref = params;
@@ -1922,7 +1958,7 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 	while (!tok_is(c, TOKEN_RBRACE))
 	{
 		ContractDescription contracts = EMPTY_CONTRACT;
-		if (!parse_element_contract(c, &contracts, "struct/union members")) return decl_poison(parent);
+		if (!parse_element_contract(c, &contracts, "struct/union members")) return false;
 		TokenType token_type = c->tok;
 		if (token_type == TOKEN_STRUCT || token_type == TOKEN_UNION || token_type == TOKEN_BITSTRUCT)
 		{
@@ -1935,7 +1971,6 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 				if (token_is_some_ident(c->tok))
 				{
 					RETURN_PRINT_ERROR_HERE("The name of an inner struct or union must be a name starting with a lowercase letter.");
-					return decl_poison(parent);
 				}
 			}
 			else
@@ -1947,23 +1982,31 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 			scratch_buffer_clear();
 			scratch_buffer_append(parent->type->name);
 			scratch_buffer_append(".");
-			scratch_buffer_append(member->name ? member->name : "$anon");
+			if (member->name)
+			{
+				scratch_buffer_append(member->name);
+			}
+			else
+			{
+				scratch_buffer_append_unsigned_int(index);
+			}
 			member->type->name = scratch_buffer_interned();
 
 			member->strukt.parent = declid(parent);
 			if (decl_kind == DECL_BITSTRUCT)
 			{
-				TRY_CONSUME_OR_RET(TOKEN_COLON, "':' followed by bitstruct type (e.g. 'int') was expected here.", poisoned_decl);
-				ASSIGN_TYPE_OR_RET(member->strukt.container_type, parse_optional_type_no_generic(c), poisoned_decl);
-				if (!parse_attributes_for_global(c, member)) return decl_poison(parent);
-				if (!parse_bitstruct_body(c, member)) return decl_poison(parent);
+				TRY_CONSUME_OR_RET(TOKEN_COLON, "':' followed by bitstruct type (e.g. 'int') was expected here.", false);
+				ASSIGN_TYPE_OR_RET(member->strukt.container_type, parse_optional_type_no_generic(c), false);
+				if (!parse_attributes_for_global(c, member)) return false;
+				if (!parse_bitstruct_body(c, member)) return false;
 			}
 			else
 			{
-				bool is_cond;
-				if (!parse_attributes(c, &member->attributes, NULL, NULL, &is_cond, "on struct and union fields", NULL)) return false;
+				bool is_cond, is_feat_cond;
+				if (!parse_attributes(c, &member->attributes, NULL, NULL, &is_cond, "on struct and union fields", NULL, &is_feat_cond)) return false;
 				member->is_cond = is_cond;
-				if (!parse_struct_body(c, member)) return decl_poison(parent);
+				member->is_feat_cond = is_feat_cond;
+				if (!parse_struct_body(c, member)) return false;
 			}
 			member->docs = decl_from_contract_description(&contracts);
 			attach_deprecation_from_contract(c, &contracts, member);
@@ -1992,7 +2035,7 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 		}
 		ASSIGN_TYPE_OR_RET(TypeInfo *type, parse_type(c), false);
 
-		unsigned first_member_index = vec_size(parent->strukt.members);
+		int first_member_index = vec_size(parent->strukt.members);
 		while (1)
 		{
 			if (!tok_is(c, TOKEN_IDENT)) RETURN_PRINT_ERROR_HERE("A valid member name was expected here.");
@@ -2007,8 +2050,10 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 			}
 			advance(c);
 			bool is_cond;
-			if (!parse_attributes(c, &member->attributes, NULL, NULL, &is_cond, "on struct and union fields", NULL)) return false;
+			bool is_feat_cond;
+			if (!parse_attributes(c, &member->attributes, NULL, NULL, &is_cond, "on struct and union fields", NULL, &is_feat_cond)) return false;
 			member->is_cond = is_cond;
+			member->is_feat_cond = is_feat_cond;
 			if (!try_consume(c, TOKEN_COMMA)) break;
 			if (was_inline)
 			{
@@ -2020,7 +2065,7 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 			}
 		}
 		Decl **members = parent->strukt.members;
-		unsigned last_index = vec_size(members) - 1;
+		int last_index = vec_size(members) - 1;
 		if (last_index != first_member_index)
 		{
 			Decl *last_member = members[last_index];
@@ -2029,10 +2074,12 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
 			{
 				// Copy attributes
 				bool is_cond = last_member->is_cond;
-				for (unsigned i = first_member_index; i < last_index; i++)
+				bool is_feat_cond = last_member->is_feat_cond;
+				for (int i = first_member_index; i < last_index; i++)
 				{
 					Decl *member = members[i];
 					if (is_cond) member->is_cond = true;
+					if (is_feat_cond) member->is_feat_cond = true;
 					ASSERT(!member->attributes);
 					member->attributes = copy_attributes_single(attributes);
 				}
@@ -2050,7 +2097,8 @@ static bool parse_struct_body(ParseContext *c, Decl *parent)
  */
 static inline Decl *parse_typedef_declaration(ParseContext *c)
 {
-	advance_and_verify(c, TOKEN_TYPEDEF);
+	advance(c);
+	//advance_and_verify(c, TOKEN_TYPEDEF);
 
 	Decl *decl = decl_new_with_type(symstr(c), &c->span, DECL_TYPEDEF);
 	decl->docs = decl_from_contract_description(&c->contracts);
@@ -2157,11 +2205,12 @@ static inline bool parse_bitstruct_body(ParseContext *c, Decl *decl)
 				}
 				is_consecutive = true;
 			}
-			bool is_cond = false;
-			if (!parse_attributes(c, &member_decl->attributes, NULL, NULL, &is_cond, "on bitstruct fields", NULL)) return false;
+			bool is_cond, is_feat_cond;
+			if (!parse_attributes(c, &member_decl->attributes, NULL, NULL, &is_cond, "on bitstruct fields", NULL, &is_feat_cond)) return false;
 			member_decl->is_cond = is_cond;
+			member_decl->is_feat_cond = is_feat_cond;
 			CONSUME_OR_RET(TOKEN_EOS, false);
-			unsigned index = vec_size(decl->strukt.members);
+			int index = vec_size(decl->strukt.members);
 			member_decl->var.start_bit = index;
 			member_decl->var.end_bit = index;
 			vec_add(decl->strukt.members, member_decl);
@@ -2178,9 +2227,10 @@ static inline bool parse_bitstruct_body(ParseContext *c, Decl *decl)
 		{
 			member_decl->var.end = NULL;
 		}
-		bool is_cond = false;
-		if (!parse_attributes(c, &member_decl->attributes, NULL, NULL, &is_cond, "on bitstruct fields", NULL)) return false;
+		bool is_cond, is_feat_cond;
+		if (!parse_attributes(c, &member_decl->attributes, NULL, NULL, &is_cond, "on bitstruct fields", NULL, &is_feat_cond)) return false;
 		member_decl->is_cond = is_cond;
+		member_decl->is_feat_cond = is_feat_cond;
 		CONSUME_EOS_OR_RET(false);
 		if (is_consecutive)
 		{
@@ -2384,7 +2434,7 @@ static inline Decl *parse_alias_type(ParseContext *c)
 		{
 			return poisoned_decl;
 		}
-		if (!parse_attributes(c, &decl_type->attributes, NULL, NULL, NULL, "on the target of an alias (maybe you intended it *before* the '='?)", NULL)) return poisoned_decl;
+		if (!parse_attributes(c, &decl_type->attributes, NULL, NULL, NULL, "on the target of an alias (maybe you intended it *before* the '='?)", NULL, NULL)) return poisoned_decl;
 		attach_deprecation_from_contract(c, &c->contracts, decl_type);
 		RANGE_EXTEND_PREV(decl_type);
 		RANGE_EXTEND_PREV(decl);
@@ -2499,7 +2549,6 @@ static inline Decl *parse_alias_ident(ParseContext *c)
 
 	ASSIGN_EXPR_OR_RET(decl->define_decl.alias_expr, parse_expr(c), poisoned_decl);
 
-
 	if (!parse_attach_contracts(decl_template_get_generic(decl), &c->contracts)) return poisoned_decl;
 	RANGE_EXTEND_PREV(decl);
 	CONSUME_EOS_OR_RET(poisoned_decl);
@@ -2507,11 +2556,12 @@ static inline Decl *parse_alias_ident(ParseContext *c)
 }
 
 /**
- * define_attribute ::= 'attrdef' AT_TYPE_IDENT '(' parameter_list ')' opt_attributes '=' '{' attributes? '}' ';'
+ * define_attribute ::= 'attrmacro' AT_TYPE_IDENT '(' parameter_list ')' opt_attributes '=' '{' attributes? '}' ';'
  */
 static inline Decl *parse_attrdef(ParseContext *c)
 {
-	advance_and_verify(c, TOKEN_ATTRDEF);
+	advance(c);
+	//advance_and_verify(c, TOKEN_ATTRDEF);
 
 	Decl *decl = decl_new_loc(DECL_ATTRIBUTE, symstr(c), c->span);
 
@@ -2531,6 +2581,8 @@ static inline Decl *parse_attrdef(ParseContext *c)
 	Attr **attributes = NULL;
 	if (!parse_attributes_for_global(c, decl)) return poisoned_decl;
 
+	decl->docs = decl_from_contract_description(&c->contracts);
+
 	// Empty
 	if (try_consume(c, TOKEN_EOS)) return decl;
 
@@ -2543,7 +2595,7 @@ static inline Decl *parse_attrdef(ParseContext *c)
 
 	bool is_cond;
 	bool is_builtin = false;
-	if (!parse_attribute_list(c, &attributes, NULL, decl_needs_prefix(decl) ? &is_builtin : NULL, &is_cond, true, "cannot be aliased using 'attrdef'", NULL)) return poisoned_decl;
+	if (!parse_attribute_list(c, &attributes, NULL, decl_needs_prefix(decl) ? &is_builtin : NULL, &is_cond, true, "cannot be aliased using 'attrmacro'", NULL, NULL)) return poisoned_decl;
 	decl->attr_decl.attrs = attributes;
 	CONSUME_EOS_OR_RET(poisoned_decl);
 	return decl;
@@ -2671,8 +2723,7 @@ static inline Decl *parse_macro_declaration(ParseContext *c)
 	attach_deprecation_from_contract(c, &c->contracts, decl);
 	if (tok_is(c, TOKEN_IMPLIES))
 	{
-		ASSIGN_ASTID_OR_RET(decl->func_decl.body,
-							parse_short_body(c, decl->func_decl.signature.rtype, true), poisoned_decl);
+		ASSIGN_ASTID_OR_RET(decl->func_decl.body, parse_short_body(c, decl, false), poisoned_decl);
 		return decl;
 	}
 	ASSIGN_ASTID_OR_RET(decl->func_decl.body, parse_compound_stmt(c), poisoned_decl);
@@ -2691,19 +2742,8 @@ static inline Decl *parse_fault(ParseContext *c)
 	return decl;
 }
 
-/**
- * faultdef_declaration ::= FAULTDEF CONST_IDENT (',' CONST_IDENT)* ','? ';'
- */
-static inline Decl *parse_faultdef_declaration(ParseContext *c)
+static inline Decl *parse_faultdef_multirow(ParseContext *c)
 {
-	advance_and_verify(c, TOKEN_FAULTDEF);
-
-	if (c->lexer.token_type == TOKEN_EOS)
-	{
-		ASSIGN_DECL_OR_RET(Decl *decl, parse_fault(c), poisoned_decl);
-		CONSUME_EOS_OR_RET(poisoned_decl);
-		return decl;
-	}
 	Decl **decls = NULL;
 	while (!try_consume(c, TOKEN_EOS))
 	{
@@ -2717,6 +2757,61 @@ static inline Decl *parse_faultdef_declaration(ParseContext *c)
 	{
 		PRINT_ERROR_LAST("Expected the name of a fault here.");
 		return poisoned_decl;
+	}
+	Decl *decl = decl_calloc();
+	decl->decl_kind = DECL_GROUP;
+	decl->decl_list = decls;
+	decl->docs = decl_from_contract_description(&c->contracts);
+	return decl;
+}
+/**
+ * faultdef_declaration ::= FAULTDEF CONST_IDENT (',' CONST_IDENT)* ','? ';'
+ */
+static inline Decl *parse_faultdef_declaration(ParseContext *c)
+{
+	advance(c);
+	// advance_and_verify(c, TOKEN_FAULTDEF);
+
+	if (c->lexer.token_type == TOKEN_EOS)
+	{
+		ASSIGN_DECL_OR_RET(Decl *decl, parse_fault(c), poisoned_decl);
+		CONSUME_EOS_OR_RET(poisoned_decl);
+		return decl;
+	}
+	return parse_faultdef_multirow(c);
+}
+
+/**
+ * excuse_declaration ::= EXCUSE CONST_IDENT (',' CONST_IDENT)* ','? ';'
+ *                      | EXCUSE '{' CONST_IDENT (',' CONST_IDENT)* ','? '}'
+ */
+static inline Decl *parse_excuse_declaration(ParseContext *c)
+{
+	advance(c);
+
+	if (c->lexer.token_type == TOKEN_EOS)
+	{
+		ASSIGN_DECL_OR_RET(Decl *decl, parse_fault(c), poisoned_decl);
+		CONSUME_EOS_OR_RET(poisoned_decl);
+		return decl;
+	}
+
+	if (!try_consume(c, TOKEN_LBRACE))
+	{
+		return parse_faultdef_multirow(c);
+	}
+
+	Decl **decls = NULL;
+	while (true)
+	{
+		ASSIGN_DECL_OR_RET(Decl *decl, parse_fault(c), poisoned_decl);
+		vec_add(decls, decl);
+		if (!try_consume(c, TOKEN_COMMA))
+		{
+			CONSUME_OR_RET(TOKEN_RBRACE, poisoned_decl);
+			break;
+		}
+		if (try_consume(c, TOKEN_RBRACE)) break;
 	}
 	Decl *decl = decl_calloc();
 	decl->decl_kind = DECL_GROUP;
@@ -2747,10 +2842,9 @@ static inline bool parse_enum_param_list(ParseContext *c, Decl*** parameters_ref
 	return true;
 }
 
-static bool parse_enum_values(ParseContext *c, Decl*** values_ref, Visibility visibility, bool is_single_value, bool is_constdef)
+static bool parse_enum_values(ParseContext *c, Decl*** values_ref, Visibility visibility, bool is_constset)
 {
 	Decl **values = NULL;
-	bool deprecate_warn = true;
 	SourceLoc start = c->prev_span;
 
 	while (!try_consume(c, TOKEN_RBRACE))
@@ -2759,7 +2853,7 @@ static bool parse_enum_values(ParseContext *c, Decl*** values_ref, Visibility vi
 		if (!parse_element_contract(c, &contracts, "enum values")) return false;
 		Decl *enum_const = decl_new_loc(DECL_ENUM_CONSTANT, symstr(c), c->span);
 		enum_const->docs = decl_from_contract_description(&contracts);
-		if (is_constdef) enum_const->enum_constant.is_raw = is_constdef;
+		if (is_constset) enum_const->enum_constant.is_raw = is_constset;
 		enum_const->visibility = visibility;
 		const char *name = enum_const->name;
 		if (!consume_const_name(c, "enum constant")) return false;
@@ -2774,48 +2868,16 @@ static bool parse_enum_values(ParseContext *c, Decl*** values_ref, Visibility vi
 		}
 		if (!parse_attributes_for_global(c, enum_const)) return false;
 		attach_deprecation_from_contract(c, &contracts, enum_const);
-		if (is_constdef && try_consume(c, TOKEN_EQ))
+		if (is_constset)
 		{
-			Expr **args = NULL;
-			if (is_single_value || !tok_is(c, TOKEN_LBRACE))
+			if (try_consume(c, TOKEN_EQ))
 			{
 				ASSIGN_EXPR_OR_RET(Expr *single, parse_constant_expr(c), false);
-				if (is_constdef)
-				{
-					enum_const->enum_constant.value = single;
-					goto NEXT;
-				}
-				vec_add(args, single);
+				enum_const->enum_constant.value = single;
 			}
-			else
-			{
-				CONSUME_OR_RET(TOKEN_LBRACE, false);
-				while (1)
-				{
-					if (try_consume(c, TOKEN_RBRACE)) break;
-					ASSIGN_EXPR_OR_RET(Expr *arg, parse_expr(c), false);
-					vec_add(args, arg);
-					if (tok_is(c, TOKEN_COLON) && arg->expr_kind == EXPR_UNRESOLVED_IDENTIFIER)
-					{
-						SourceLoc loc = extend_loc_with_token(sourcelocptr(arg->loc), &c->span);
-						print_error_at_loc(&loc,
-									   "This looks like a designated initializer, but that style of declaration "
-									   "is not supported for declaring enum associated values.");
-						return false;
-					}
-					if (!try_consume(c, TOKEN_COMMA))
-					{
-						if (!try_consume(c, TOKEN_RBRACE))
-						{
-							RETURN_PRINT_ERROR_HERE("A comma or a closing brace was expected here.");
-						}
-						break;
-					}
-				}
-			}
-			enum_const->enum_constant.associated = args;
+
 		}
-		else if (!is_constdef && try_consume(c, TOKEN_LBRACE))
+		else if (try_consume(c, TOKEN_LBRACE))
 		{
 			Expr **args = NULL;
 			while (1)
@@ -2832,31 +2894,24 @@ static bool parse_enum_values(ParseContext *c, Decl*** values_ref, Visibility vi
 						return false;
 				}
 
-				if (!try_consume(c, TOKEN_COMMA))
-				{
-					if (!try_consume(c, TOKEN_RBRACE))
-					{
-						RETURN_PRINT_ERROR_HERE("A comma or a closing brace was expected here.");
-					}
-					break;
-				}
+				if (try_consume(c, TOKEN_COMMA)) continue;
+				if (!try_consume(c, TOKEN_RBRACE)) RETURN_PRINT_ERROR_HERE("A comma or a closing brace was expected here.");
+				break;
 			}
 			enum_const->enum_constant.associated = args;
 		}
-NEXT:
 		vec_add(values, enum_const);
 		// Allow trailing ','
 		if (!try_consume(c, TOKEN_COMMA))
 		{
 			if (tok_is(c, TOKEN_CONST_IDENT))
 			{
-				PRINT_ERROR_HERE("It looks like you forgot a comma before this identifier.");
-				return false;
+				RETURN_PRINT_ERROR_HERE("It looks like you forgot a comma before this identifier.");
 			}
 			EXPECT_OR_RET(TOKEN_RBRACE, false);
 		}
 	}
-	if (!is_constdef && vec_size(values) == 0)
+	if (!is_constset && vec_size(values) == 0)
 	{
 		print_error_after(&start, "An enum must have at least one value.");
 		return false;
@@ -2874,11 +2929,12 @@ NEXT:
  */
 static inline Decl *parse_enum_declaration(ParseContext *c)
 {
-	bool is_constdef = false;
-	if (tok_is(c, TOKEN_CONSTDEF))
+	bool is_constset = false;
+	if (tok_is(c, TOKEN_CONSTDEF) || tok_is(c, TOKEN_CONSTSET))
 	{
-		advance_and_verify(c, TOKEN_CONSTDEF);
-		is_constdef = true;
+		advance(c);
+		//advance_and_verify(c, TOKEN_CONSTSET);
+		is_constset = true;
 	}
 	else
 	{
@@ -2887,7 +2943,7 @@ static inline Decl *parse_enum_declaration(ParseContext *c)
 
 	const char *name = symstr(c);
 	SourceLoc loc = c->span;
-	if (!consume_type_name(c, is_constdef ? "constdef" : "enum" )) return poisoned_decl;
+	if (!consume_type_name(c, is_constset ? "constset" : "enum" )) return poisoned_decl;
 	TypeInfo **interfaces = NULL;
 	if (!parse_interface_impls(c, &interfaces)) return poisoned_decl;
 	TypeInfo *type = NULL;
@@ -2899,7 +2955,7 @@ static inline Decl *parse_enum_declaration(ParseContext *c)
 		if (!tok_is(c, TOKEN_LPAREN) && !tok_is(c, TOKEN_LBRACE))
 		{
 			val_is_inline = try_consume(c, TOKEN_INLINE);
-			if (val_is_inline && !is_constdef)
+			if (val_is_inline && !is_constset)
 			{
 				PRINT_ERROR_LAST("An enum cannot have 'inline' on its underlying type.");
 				return poisoned_decl;
@@ -2907,14 +2963,14 @@ static inline Decl *parse_enum_declaration(ParseContext *c)
 			ASSIGN_TYPE_OR_RET(type, parse_optional_type_no_generic(c), poisoned_decl);
 			if (type->optional)
 			{
-				RETURN_PRINT_ERROR_AT(poisoned_decl, type, "An enum or constdef can't have an optional type.");
+				RETURN_PRINT_ERROR_AT(poisoned_decl, type, "An enum or constset can't have an optional type.");
 			}
 		}
-		if (is_constdef)
+		if (is_constset)
 		{
 			if (tok_is(c, TOKEN_LPAREN))
 			{
-				PRINT_ERROR_HERE("Constdefs cannot have associated values.");
+				PRINT_ERROR_HERE("Constsets cannot have associated values.");
 				return poisoned_decl;
 			}
 		}
@@ -2924,18 +2980,17 @@ static inline Decl *parse_enum_declaration(ParseContext *c)
 		}
 	}
 
-	Decl *decl = decl_new_with_type(name, &loc, is_constdef ? DECL_CONSTDEF : DECL_ENUM);
+	Decl *decl = decl_new_with_type(name, &loc, is_constset ? DECL_CONSTSET : DECL_ENUM);
 	decl->docs = decl_from_contract_description(&c->contracts);
 	decl->interfaces = interfaces;
 	if (param_list) decl->enums.parameters = param_list;
 	if (!parse_attributes_for_global(c, decl)) return poisoned_decl;
-	unsigned expected_parameters = vec_size(decl->enums.parameters);
 	Visibility visibility = decl->visibility;
 	CONSUME_OR_RET(TOKEN_LBRACE, poisoned_decl);
 
 	decl->enums.type_info = type ? type : type_info_new_base(type_int, decl->loc);
-	if (is_constdef && val_is_inline) decl->is_substruct = true;
-	if (!parse_enum_values(c, &decl->enums.values, visibility, is_constdef || expected_parameters == 1, is_constdef)) return poisoned_decl;
+	if (is_constset && val_is_inline) decl->is_substruct = true;
+	if (!parse_enum_values(c, &decl->enums.values, visibility, is_constset)) return poisoned_decl;
 	return decl;
 }
 
@@ -2996,8 +3051,7 @@ static inline Decl *parse_func_definition(ParseContext *c, FunctionParse parse_k
 
 	if (tok_is(c, TOKEN_IMPLIES))
 	{
-		ASSIGN_ASTID_OR_RET(func->func_decl.body,
-							parse_short_body(c, func->func_decl.signature.rtype, true), poisoned_decl);
+		ASSIGN_ASTID_OR_RET(func->func_decl.body, parse_short_body(c, func, false), poisoned_decl);
 	}
 	else if (tok_is(c, TOKEN_LBRACE))
 	{
@@ -3132,11 +3186,18 @@ static bool parse_doc_direct_comment(ParseContext *c, const char **out_str)
 /**
  * contract ::= expression_list (':'? STRING)?
  */
-static inline bool parse_doc_contract(ParseContext *c, Expr ***list_ref, const char *prefix)
+static inline bool parse_doc_contract(ParseContext *c, Expr ***list_ref, SourceLocId *linked_to_param_ref)
 {
 	Expr *expr = EXPR_NEW_TOKEN(EXPR_CONTRACT);
 	const char *start = c->lexer.data.lex_start;
 	advance(c);
+	if (linked_to_param_ref && try_consume(c, TOKEN_LBRACKET))
+	{
+		if (!parse_contract_param_name(c, &expr->contract_expr.param.name)) return false;
+		*linked_to_param_ref = expr->loc;
+		start = c->lexer.data.lex_start;
+		CONSUME_OR_RET(TOKEN_RBRACKET, false);
+	}
 	ASSIGN_EXPR_OR_RET(expr->contract_expr.decl_exprs, parse_expression_list(c, false), false);
 	RANGE_EXTEND_PREV(expr);
 	const char *end = start + 1;
@@ -3144,10 +3205,8 @@ static inline bool parse_doc_contract(ParseContext *c, Expr ***list_ref, const c
 	if (end > c->data.lex_start) end = c->data.lex_start;
 	while (is_space(end[-1])) end--;
 	scratch_buffer_clear();
-	scratch_buffer_append(prefix);
-	scratch_buffer_append(" \"");
 	scratch_buffer_append_remove_space(start, (int)(end - start));
-	scratch_buffer_append("\" violated");
+	expr->contract_expr.expr_string = scratch_buffer_copy();
 	bool docs_to_comment = false;
 	if (parse_docs_to_comment(c))
 	{
@@ -3160,9 +3219,8 @@ static inline bool parse_doc_contract(ParseContext *c, Expr ***list_ref, const c
 	}
 	if (tok_is(c, TOKEN_STRING))
 	{
-		scratch_buffer_append(": '");
+		scratch_buffer_clear();
 		if (!parse_joined_strings(c, NULL, NULL)) return false;
-		scratch_buffer_append("'.");
 		expr->contract_expr.comment = scratch_buffer_copy();
 		if (!docs_to_comment)
 		{
@@ -3170,15 +3228,34 @@ static inline bool parse_doc_contract(ParseContext *c, Expr ***list_ref, const c
 			return false;
 		}
 	}
-	else
-	{
-		scratch_buffer_append(".");
-		expr->contract_expr.expr_string = scratch_buffer_copy();
-	}
 	vec_add(*list_ref, expr);
 	return true;
 }
 
+static inline bool parse_contract_param_name(ParseContext *c, const char **name_ref)
+{
+	switch (c->tok)
+	{
+		case TOKEN_IDENT:
+		case TOKEN_CT_IDENT:
+		case TOKEN_CT_TYPE_IDENT:
+		case TOKEN_HASH_IDENT:
+			*name_ref = symstr(c);
+			advance(c);
+			return true;
+		case TOKEN_ELLIPSIS:
+			*name_ref = NULL;
+			advance(c);
+			return true;
+		case TOKEN_TYPE_IDENT:
+		case TOKEN_CT_CONST_IDENT:
+		case TOKEN_CONST_IDENT:
+			RETURN_PRINT_ERROR_HERE("This is not a valid parameter name.");
+		default:
+			RETURN_PRINT_ERROR_HERE("Expected a parameter name here.");
+	}
+	UNREACHABLE
+}
 /**
  * param_contract ::= '@param' inout_attribute? any_identifier ( ':' STRING )?
  * inout_attribute ::= '[' '&'? ('in' | 'inout' | 'out') ']'
@@ -3208,36 +3285,30 @@ static inline bool parse_contract_param(ParseContext *c, ContractParam **list_re
 		{
 			mod = INOUT_OUT;
 		}
+		else if (modifier == kw_own)
+		{
+			mod = INOUT_OWN;
+		}
+		else if (modifier == kw_init)
+		{
+			mod = INOUT_INIT;
+		}
+		else if (modifier == kw_drop)
+		{
+			mod = INOUT_DROP;
+		}
 		else
 		{
-			RETURN_PRINT_ERROR_LAST("'in', 'out' or 'inout' were expected.");
+			RETURN_PRINT_ERROR_LAST("'in', 'out', 'inout', 'init', 'drop' or 'own' was expected.");
 		}
 		CONSUME_OR_RET(TOKEN_RBRACKET, false);
 	}
 
 	ContractParam param = { .loc = make_loc(loc) };
-	switch (c->tok)
-	{
-		case TOKEN_IDENT:
-		case TOKEN_CT_IDENT:
-		case TOKEN_CT_TYPE_IDENT:
-		case TOKEN_HASH_IDENT:
-			param.name = symstr(c);
-			break;
-		case TOKEN_ELLIPSIS:
-			param.name = NULL;
-			break;
-		case TOKEN_TYPE_IDENT:
-		case TOKEN_CT_CONST_IDENT:
-		case TOKEN_CONST_IDENT:
-			RETURN_PRINT_ERROR_HERE("This is not a valid parameter name.");
-		default:
-			RETURN_PRINT_ERROR_HERE("Expected a parameter name here.");
-	}
+	if (!parse_contract_param_name(c, &param.name)) return false;
 	param.modifier = mod;
 
 	param.by_ref = is_ref;
-	advance(c);
 	RANGE_EXTEND_PREV(&param);
 	if (parse_docs_to_comment(c))
 	{
@@ -3321,7 +3392,9 @@ static bool parse_contracts(ParseContext *c, ContractDescription *contracts_ref)
 				contracts_ref->first_contract = loc;
 				contracts_ref->has_contracts = true;
 			}
-			if (!parse_doc_contract(c, &contracts_ref->requires, "@require")) return false;
+			SourceLocId linked_to_param = 0;
+			if (!parse_doc_contract(c, &contracts_ref->requires, &linked_to_param)) return false;
+			if (linked_to_param && !contracts_ref->first_variable_require) contracts_ref->first_variable_require = linked_to_param;
 			goto END;
 		}
 		if (contracts_ref->first_non_require == 0)
@@ -3393,7 +3466,7 @@ static bool parse_contracts(ParseContext *c, ContractDescription *contracts_ref)
 				contracts_ref->first_contract = loc;
 				contracts_ref->has_contracts = true;
 			}
-			if (!parse_doc_contract(c, &contracts_ref->ensures, "@ensure")) return false;
+			if (!parse_doc_contract(c, &contracts_ref->ensures, NULL)) return false;
 		}
 		else if (name == kw_at_pure)
 		{
@@ -3435,6 +3508,27 @@ static Decl *parse_ct_include(ParseContext *c)
 	return decl;
 }
 
+
+static Decl *parse_feat(ParseContext *c)
+{
+	advance_and_verify(c, TOKEN_CT_FEATDEF);
+	if (!tok_is(c, TOKEN_CONST_IDENT))
+	{
+		PRINT_ERROR_HERE("Expected a feature name, like '$featdef MY_FEATURE;'.");
+		return poisoned_decl;
+	}
+	Decl *decl = decl_new_var_loc(symstr(c), &c->span, NULL, VARDECL_CONST);
+	decl->unit = c->unit;
+	decl->docs = decl_from_contract_description(&c->contracts);
+	advance(c);
+	if (try_consume(c, TOKEN_EQ))
+	{
+		ASSIGN_EXPR_OR_RET(decl->var.init_expr, parse_expr(c), poisoned_decl);
+	}
+	CONSUME_OR_RET(TOKEN_EOS, poisoned_decl);
+	vec_add(compiler.context.feature_defs, decl);
+	return NULL;
+}
 
 static Decl *parse_expand(ParseContext *c)
 {
@@ -3490,8 +3584,8 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 {
 	c->contracts = (ContractDescription){ .first = 0 };
 	if (!parse_contracts(c, &c->contracts)) return poisoned_decl;
-	Decl *decl;
 
+	Decl *decl;
 	TokenType tok = c->tok;
 	if (tok != TOKEN_MODULE && !c->unit->module)
 	{
@@ -3542,6 +3636,12 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 					print_error_at(c->unit->module->name->loc, "This file begins with an auto-generated module '%s', which isn't compatible with having other module sections, please start the file with an explicit 'module'.",
 						c->unit->module->name->module);
 					sema_note_prev_at(make_loc(c->span), "This declaration creates the next module section.");
+					FOREACH(Decl *, feature, compiler.context.feature_defs)
+					{
+						if (feature->unit != c->unit) continue;
+						sema_note_prev_at(feature->loc, "'$featdef' must be placed after 'module'.");
+						break;
+					}
 					c->unit->module_generated = false;
 					return poisoned_decl;
 				}
@@ -3554,7 +3654,7 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 			if (!parse_module(c)) return poisoned_decl;
 			return NULL;
 		case TOKEN_DOCS_START:
-			PRINT_ERROR_HERE("There are more than one doc comment in a row, that is not allowed.");
+			PRINT_ERROR_HERE("Multiple doc-comment blocks are not allowed. You can try combining them into a single '<* ... *>'.");
 			return poisoned_decl;
 		case TOKEN_ALIAS:
 			decl = parse_alias(c);
@@ -3569,13 +3669,13 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 				return NULL;
 			}
 			break;
+		case TOKEN_ATTRMACRO:
 		case TOKEN_ATTRDEF:
 			decl = parse_attrdef(c);
 			attach_contracts = true;
 			break;
 		case TOKEN_FN:
 			decl = parse_func_definition(c, c->unit->is_interface_file ? FUNC_PARSE_C3I : FUNC_PARSE_REGULAR);
-
 			break;
 		case TOKEN_CT_ASSERT:
 			{
@@ -3585,6 +3685,14 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 				decl->ct_assert_decl = ast;
 				return decl;
 			}
+		case TOKEN_CT_FEATDEF:
+			if (c->contracts.has_contracts) goto CONTRACT_NOT_ALLOWED;
+			if (!context_out)
+			{
+				PRINT_ERROR_HERE("'$featdef' is not valid inside an include.");
+				return poisoned_decl;
+			}
+			return parse_feat(c);
 		case TOKEN_CT_ERROR:
 		{
 			if (c->contracts.has_contracts) goto CONTRACT_NOT_ALLOWED;
@@ -3648,6 +3756,7 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 			break;
 		case TOKEN_ENUM:
 		case TOKEN_CONSTDEF:
+		case TOKEN_CONSTSET:
 			decl = parse_enum_declaration(c);
 			attach_contracts = true;
 			break;
@@ -3656,6 +3765,12 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 			attach_contracts = true;
 			break;
 		case TOKEN_IDENT:
+			if (symstr(c) == kw_excuse)
+			{
+				decl = parse_excuse_declaration(c);
+				attach_contracts = true;
+				break;
+			}
 			decl = parse_global_declaration(c);
 			attach_contracts = true;
 			break;
@@ -3689,11 +3804,17 @@ Decl *parse_top_level_statement(ParseContext *c, ParseContext **context_out)
 	}
 	if (!decl_ok(decl)) return decl;
 	attach_deprecation_from_contract(c, &c->contracts, decl);
-	if (attach_contracts && c->contracts.has_contracts && !parse_attach_contracts(decl_template_get_generic(decl), &c->contracts)) return poisoned_decl;
+	if (attach_contracts)
+	{
+		if (c->contracts.has_contracts && !parse_attach_contracts(decl_template_get_generic(decl), &c->contracts)) return poisoned_decl;
+		if (c->contracts.opt_returns || c->contracts.return_desc || c->contracts.params)
+		{
+			print_error_at(c->contracts.first_non_require, "'@param', '@return' and '@return?' can only be used with functions and macros.");
+		}
+	}
 	ASSERT(decl);
 	return decl;
 CONTRACT_NOT_ALLOWED:
 	print_error_at(c->contracts.first, "Contracts are only used for modules, functions and macros.");
 	return poisoned_decl;
 }
-

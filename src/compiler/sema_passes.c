@@ -7,7 +7,7 @@
 
 void parent_path(StringSlice *slice)
 {
-	for (int i = (int)slice->len - 1; i >= 0; i--)
+	for (int i = (int)slice->len - 1; i > 0; i--)
 	{
 		if (slice->ptr[i] == ':')
 		{
@@ -17,6 +17,7 @@ void parent_path(StringSlice *slice)
 	}
 	slice->len = 0;
 }
+
 
 void sema_analyse_pass_module_hierarchy(Module *module)
 {
@@ -47,6 +48,30 @@ void sema_analyse_pass_module_hierarchy(Module *module)
 	sema_analyze_stage(parent_module, ANALYSIS_MODULE_HIERARCHY);
 }
 
+
+void sema_analyse_pass_remove_feat_conditionals(Module *module)
+{
+	FOREACH(CompilationUnit *, unit, module->units)
+	{
+		if (unit->feat_attributes && sema_retain_conditional_feat(unit->feat_attributes) != BOOL_TRUE)
+		{
+			vec_resize(unit->module_aliases, 0);
+			vec_resize(unit->imports, 0);
+			vec_resize(unit->global_decls, 0);
+			vec_resize(unit->global_cond_decls, 0);
+			FOREACH(Decl *, decl, module->generic_sections)
+			{
+				if (decl->unit == unit)
+				{
+					vec_resize(decl->generic_decl.conditional_decls, 0);
+					vec_resize(decl->generic_decl.decls, 0);
+				}
+			}
+			vec_resize(unit->ct_includes, 0);
+		}
+	}
+}
+
 void sema_analysis_pass_process_imports(Module *module)
 {
 	DEBUG_LOG("Pass: Set the top module '%s'.", module->name->module);
@@ -57,7 +82,7 @@ void sema_analysis_pass_process_imports(Module *module)
 
 	DEBUG_LOG("Pass: Importing dependencies for files in module '%s'.", module->name->module);
 
-	unsigned total_import_count = 0;
+	int total_import_count = 0;
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
 		// 1. Loop through each context in the module.
@@ -65,9 +90,9 @@ void sema_analysis_pass_process_imports(Module *module)
 
 		// 2. Loop through imports
 		Decl **imports = unit->imports;
-		unsigned import_count = vec_size(imports);
+		int import_count = vec_size(imports);
 
-		for (unsigned i = 0; i < import_count; i++)
+		for (int i = 0; i < import_count; i++)
 		{
 			// 3. Begin analysis
 			Decl *import = imports[i];
@@ -76,7 +101,7 @@ void sema_analysis_pass_process_imports(Module *module)
 			// 4. Find the module.
 			Path *path = import->import.path;
 
-			for (unsigned j = 0; j < i; j++)
+			for (int j = 0; j < i; j++)
 			{
 				if (imports[j]->import.path->module == path->module)
 				{
@@ -137,7 +162,7 @@ NEXT:;
 FOUND_ALIAS:
 			alias_module->module_alias_decl.module = import_module;
 			alias_module->resolve_status = RESOLVE_DONE;
-			for (unsigned i = 0; i < idx; i++)
+			for (int i = 0; i < idx; i++)
 			{
 				if (unit->module_aliases[i]->name == alias_module->name)
 				{
@@ -160,7 +185,7 @@ FOUND_ALIAS:
 static bool sema_check_if_implicit_generic(SemaContext *context, Decl *decl)
 {
 	if (!decl->func_decl.type_parent) return false;
-	TypeInfo *typedecl = type_infoptr(decl->func_decl.type_parent);
+	TypeInfo *typedecl = decl_find_method_target(decl);
 	if (typedecl->resolve_status == RESOLVE_DONE)
 	{
 		CanonicalType *type = typedecl->type->canonical;
@@ -219,7 +244,7 @@ INLINE File *sema_load_file(CompilationUnit *unit, Expr *filename)
 	const char *error;
 	char *path;
 	char *name;
-	if (file_namesplit(unit->file->full_path, &name, &path))
+	if (file_path_is_relative(string) && file_namesplit(unit->file->full_path, &name, &path))
 	{
 		string = file_append_path(path, string);
 	}
@@ -239,15 +264,15 @@ static Decl **sema_load_include(CompilationUnit *unit, Decl *decl)
 	{
 		RETURN_PRINT_ERROR_AT(NULL, decl, "'$include' not permitted, trust level must be set to '--trust=include' or '--trust=full' to permit it.");
 	}
-	SemaContext context;
-	sema_context_init(&context, unit);
 	FOREACH(Attr *, attr, decl->attributes)
 	{
-		if (attr->attr_kind != ATTRIBUTE_IF)
+		if (attr->attr_kind != ATTRIBUTE_IF && attr->attr_kind != ATTRIBUTE_FEAT)
 		{
 			RETURN_PRINT_ERROR_AT(NULL, attr, "Invalid attribute for '$include'.");
 		}
 	}
+	SemaContext context;
+	sema_context_init(&context, unit);
 	bool success = sema_analyse_ct_expr(&context, decl->include.filename);
 	sema_context_destroy(&context);
 	if (!success) return NULL;
@@ -315,15 +340,15 @@ static Decl **sema_run_exec(CompilationUnit *unit, Decl *decl)
 	{
 		RETURN_PRINT_ERROR_AT(NULL, decl, "'$exec' not permitted, trust level must be set to '--trust=full' to permit it.");
 	}
-	SemaContext context;
-	sema_context_init(&context, unit);
 	FOREACH(Attr *, attr, decl->attributes)
 	{
-		if (attr->attr_kind != ATTRIBUTE_IF)
+		if (attr->attr_kind != ATTRIBUTE_IF && attr->attr_kind != ATTRIBUTE_FEAT)
 		{
 			RETURN_PRINT_ERROR_AT(NULL, attr, "Invalid attribute for '$exec'.");
 		}
 	}
+	SemaContext context;
+	sema_context_init(&context, unit);
 	Expr *filename = decl->exec_decl.filename;
 	bool success = sema_analyse_ct_expr(&context, filename);
 	FOREACH(Expr *, arg, decl->exec_decl.args) success &= sema_analyse_ct_expr(&context, arg);
@@ -400,15 +425,15 @@ static Decl **sema_run_exec(CompilationUnit *unit, Decl *decl)
 
 static Decl **sema_interpret_expand(CompilationUnit *unit, Decl *decl)
 {
-	SemaContext context;
-	sema_context_init(&context, unit);
 	FOREACH(Attr *, attr, decl->attributes)
 	{
-		if (attr->attr_kind != ATTRIBUTE_IF)
+		if (attr->attr_kind != ATTRIBUTE_IF && attr->attr_kind != ATTRIBUTE_FEAT)
 		{
 			RETURN_PRINT_ERROR_AT(NULL, attr, "Invalid attribute for '$expand'.");
 		}
 	}
+	SemaContext context;
+	sema_context_init(&context, unit);
 	Expr *string = decl->expand_decl;
 	bool success = sema_analyse_ct_expr(&context, string);
 	sema_context_destroy(&context);
@@ -491,7 +516,6 @@ void sema_analysis_pass_process_includes(Module *module)
 	DEBUG_LOG("Pass: Process includes for module '%s'.", module->name->module);
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
-		if (unit->if_attr) continue;
 		// Process all includes
 		sema_process_includes(unit);
 		ASSERT(vec_size(unit->ct_includes) == 0);
@@ -501,24 +525,24 @@ void sema_analysis_pass_process_includes(Module *module)
 }
 
 
-void sema_analysis_pass_process_methods(Module *module, bool process_generic)
+void sema_analysis_pass_process_methods(Module *module)
 {
 	DEBUG_LOG("Pass: Process methods register for module '%s'.", module->name->module);
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
 		SemaContext context;
 		sema_context_init(&context, unit);
-		FOREACH(Decl *, method, process_generic ? unit->generic_methods_to_register : unit->methods_to_register)
+		int size_before = vec_size(unit->methods_to_register);
+		FOREACH(Decl *, method, unit->methods_to_register)
 		{
-			TypeInfo *parent_type_info = type_infoptr(method->func_decl.type_parent);
-			if (!process_generic && sema_unresolved_type_is_generic(&context, parent_type_info))
+			TypeInfo *parent_type_info = decl_find_method_target(method);
+			if (sema_unresolved_type_is_generic(&context, parent_type_info))
 			{
-				vec_add(unit->generic_methods_to_register, method);
+				vec_add(compiler.context.unregistered_method_specializations, method);
 				continue;
 			}
 			if (sema_analyse_method_register(&context, method))
 			{
-				if (method->decl_kind == DECL_ERASED) continue;
 				if (method->decl_kind == DECL_MACRO)
 				{
 					vec_add(unit->macro_methods, method);
@@ -530,21 +554,79 @@ void sema_analysis_pass_process_methods(Module *module, bool process_generic)
 			}
 		}
 		sema_context_destroy(&context);
-		if (process_generic)
-		{
-			vec_resize(unit->generic_methods_to_register, 0);
-		}
-		else
-		{
-			vec_resize(unit->methods_to_register, 0);
-		}
+		ASSERT(size_before == vec_size(unit->methods_to_register));
+		vec_resize(unit->methods_to_register, 0);
 	}
 
 	DEBUG_LOG("Pass finished with %d error(s).", compiler.context.errors_found);
 }
 
+/*
+ * A specialization is a generic method like:
+ * fn int Foo{int}.bar(&self) { ... }
+ * That is, the method parent is a generic instantiation.
+ */
+void sema_analysis_pass_process_method_specialization(void)
+{
+	DEBUG_LOG("Pass: Process method specializations");
+	SemaContext context;
+	CompilationUnit *unit = NULL;
+	FOREACH(Decl *, method, compiler.context.unregistered_method_specializations)
+	{
+		CompilationUnit *method_unit = method->unit;
+		if (method_unit != unit)
+		{
+			if (unit) sema_context_destroy(&context);
+			unit = method_unit;
+			sema_context_init(&context, unit);
+		}
+		if (sema_analyse_method_register(&context, method))
+		{
+			if (method->decl_kind == DECL_MACRO)
+			{
+				vec_add(unit->macro_methods, method);
+			}
+			else
+			{
+				vec_add(unit->methods, method);
+			}
+		}
+	}
+	if (unit) sema_context_destroy(&context);
+	vec_resize(compiler.context.unregistered_method_specializations, 0);
+	DEBUG_LOG("Pass finished with %d error(s).", compiler.context.errors_found);
+}
 
-void sema_analysis_pass_register_conditional_units(Module *module)
+/*
+ * Late generic declarations are processed here
+ */
+void sema_analysis_pass_process_late_generics(void)
+{
+	DEBUG_LOG("Pass: Process late generics");
+	SemaContext context;
+	CompilationUnit *unit = NULL;
+	Decl **late_generics;
+	while ((late_generics = compiler.context.unregistered_generic_decls) != NULL)
+	{
+		compiler.context.unregistered_generic_decls = NULL;
+		FOREACH(Decl *, generic, late_generics)
+		{
+			if (generic->resolve_status == RESOLVE_DONE) continue;
+			CompilationUnit *generic_unit = generic->unit;
+			if (generic_unit != unit)
+			{
+				if (unit) sema_context_destroy(&context);
+				unit = generic_unit;
+				sema_context_init(&context, unit);
+			}
+			sema_analyse_decl(&context, generic);
+		}
+	}
+	if (unit) sema_context_destroy(&context);
+	DEBUG_LOG("Pass finished with %d error(s).", compiler.context.errors_found);
+}
+
+void sema_analysis_pass_register_conditional_units_and_decls(Module *module)
 {
 	DEBUG_LOG("Pass: Register conditional units for %s", module->name->module);
 	FOREACH(CompilationUnit *, unit, module->units)
@@ -558,6 +640,7 @@ void sema_analysis_pass_register_conditional_units(Module *module)
 		SemaContext context;
 		sema_context_init(&context, unit);
 		if (!if_attr) goto CHECK_LINK;
+		SEMA_DEPRECATED(if_attr, "Top declaration '@if' is deprecated, please use '@feat' instead.");
 		if (vec_size(if_attr->exprs) != 1)
 		{
 			PRINT_ERROR_AT(if_attr, "Expected one parameter.");
@@ -583,6 +666,7 @@ void sema_analysis_pass_register_conditional_units(Module *module)
 				}
 			}
 			vec_resize(unit->ct_includes, 0);
+			sema_context_destroy(&context);
 			continue;
 		}
 CHECK_LINK:
@@ -590,13 +674,13 @@ CHECK_LINK:
 		FOREACH(Attr*,  attr, unit->attr_links)
 		{
 			Expr **exprs = attr->exprs;
-			unsigned args = vec_size(exprs);
+			int args = vec_size(exprs);
 			ASSERT(args > 0 && "Should already have been checked.");
 			Expr *cond = args > 1 ? attr->exprs[0] : NULL;
 			if (cond && !sema_analyse_expr_rvalue(&context, cond)) goto FAIL_CONTEXT;
 			bool start = cond && expr_is_const_bool(cond) ? 1 : 0;
 			bool add = start == 0 ? true : cond->const_expr.b;
-			for (unsigned i = start; i < args; i++)
+			for (int i = start; i < args; i++)
 			{
 				Expr *string = attr->exprs[i];
 				if (!sema_analyse_expr_rvalue(&context, string)) goto FAIL_CONTEXT;
@@ -637,24 +721,19 @@ FAIL_CONTEXT:
 		sema_context_destroy(&context);
 		break;
 	}
-	DEBUG_LOG("Pass finished with %d error(s).", compiler.context.errors_found);
-}
-
-void sema_analysis_pass_register_conditional_declarations(Module *module)
-{
 	DEBUG_LOG("Pass: Register conditional declarations for module '%s'.", module->name->module);
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
 		unit->module = module;
 		DEBUG_LOG("Processing %s.", unit->file->name);
-RETRY:;
+		RETRY:;
 		Decl **decls = unit->global_cond_decls;
 		FOREACH(Decl *, decl, decls)
 		{
 			unit_register_optional_global_decl(unit, decl);
 		}
 		vec_resize(decls, 0);
-RETRY_INCLUDES:
+		RETRY_INCLUDES:
 		decls = unit->ct_includes;
 		unit->ct_includes = NULL;
 		register_includes(unit, decls);
@@ -718,13 +797,36 @@ bool analyse_func_body(SemaContext *context, Decl *decl)
 		SEMA_ERROR(decl, "'extern' functions should never have a body.");
 		return decl_poison(decl);
 	}
-	// Don't analyse functions that are tests.
-	if (decl->func_decl.attr_test && !compiler.build.testing) return true;
 
-	// Don't analyse functions that are benchmarks.
-	if (decl->func_decl.attr_benchmark && !compiler.build.benchmarking) return true;
+	// Don't analyse functions that are tests / benchmarks if not included
+	if (decl_skip_benchtest_function(decl)) return true;
 
-	if (!sema_analyse_function_body(context, decl, 0)) return decl_poison(decl);
+	if (!compiler.build.collect_stats)
+	{
+		if (!sema_analyse_function_body(context, decl, 0)) return decl_poison(decl);
+		return true;
+	}
+	// Bodies of new generic instances are analysed while analysing the body that uses them,
+	// so subtract the time spent in nested bodies to get the time for this body alone.
+	double outer_nested_time = compiler.stats.nested_analysis_time;
+	compiler.stats.nested_analysis_time = 0;
+	// Analysing a generic function body is part of the generic instantiation time.
+	bool is_generic = decl->is_templated && !compiler.stats.generic_depth;
+	if (is_generic) compiler.stats.generic_depth++;
+	BenchTime start = benchstart();
+	bool success = sema_analyse_function_body(context, decl, 0);
+	double elapsed = benchmark(start);
+	if (is_generic)
+	{
+		compiler.stats.generic_depth--;
+		compiler.stats.generic_time += elapsed;
+	}
+	if (compiler.build.collect_stats_lists)
+	{
+		vec_add(compiler.stats.function_analysis_times, ((FunctionAnalysisTime) { .decl = decl, .time = elapsed - compiler.stats.nested_analysis_time }));
+	}
+	compiler.stats.nested_analysis_time = outer_nested_time + elapsed;
+	if (!success) return decl_poison(decl);
 	return true;
 }
 
@@ -773,8 +875,8 @@ INLINE void sema_analyse_weak_decls(SemaContext *context, Decl **decls)
 
 INLINE void sema_analyse_decls(SemaContext *context, Decl **decls)
 {
-	unsigned count = vec_size(decls);
-	for (unsigned i = 0; i < count; i++)
+	int count = vec_size(decls);
+	for (int i = 0; i < count; i++)
 	{
 		Decl *decl = decls[i];
 		if (decl->replacement)
@@ -797,12 +899,10 @@ void sema_analysis_pass_decls(Module *module)
 	{
 		SemaContext context;
 		sema_context_init(&context, unit);
-		context.active_scope = (DynamicScope)
-				{
+		context.active_scope = (DynamicScope) {
 					.depth = 0,
 					.label_start = 0,
-					.current_local = 0,
-				};
+					.current_local = 0, };
 		sema_analyse_decls(&context, unit->attributes);
 		sema_analyse_decls(&context, unit->enums);
 		FOREACH(Decl *, decl, unit->types)

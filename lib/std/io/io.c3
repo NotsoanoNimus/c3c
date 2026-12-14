@@ -12,12 +12,14 @@ enum SeekOrigin
 }
 
 
-faultdef
+excuse
+{
 	ALREADY_EXISTS,
 	BUSY,
 	CANNOT_READ_DIR,
 	DIR_NOT_EMPTY,
 	PARENT_DIR_MISSING,
+	CLOSED,
 	EOF,
 	FILE_CANNOT_DELETE,
 	FILE_IS_DIR,
@@ -43,8 +45,8 @@ faultdef
 	UNEXPECTED_EOF,
 	UNKNOWN_ERROR,
 	UNSUPPORTED_OPERATION,
-	WOULD_BLOCK;
-
+	WOULD_BLOCK
+}
 
 <*
  Read from a stream (default is stdin) to the next "\n"
@@ -181,8 +183,8 @@ macro sz? fprint(out, x)
 			$else
 				$if is_struct_with_default_print($Type):
 					Formatter formatter;
-                    formatter.init(&out_putstream_fn, &&(OutStream)out);
-                    return struct_to_format(x, &formatter, false);
+					formatter.init(&out_putstream_fn, &&(OutStream)out);
+					return struct_to_format(x, &formatter, false);
 				$else
 					return fprintf(out, "%s", x);
 				$endif
@@ -416,9 +418,9 @@ fn char[]? bprintf(char[] buffer, String format, args...) @maydiscard
 }
 
 // Used to print to a buffer.
-fn void? out_buffer_fn(void *data, char c) @private
+fn void? out_buffer_fn(void* data, char c) @private
 {
-	BufferData *buffer_data = data;
+	BufferData* buffer_data = data;
 	if (buffer_data.written >= buffer_data.buffer.len) return BUFFER_EXCEEDED~;
 	buffer_data.buffer[buffer_data.written++] = c;
 }
@@ -431,7 +433,7 @@ struct BufferData @private
 }
 
 // Only available with LIBC
-module std::io @if (env::LIBC);
+module std::io @feat(LIBC);
 import libc;
 
 <*
@@ -478,7 +480,7 @@ fn File* stdin()
 	return &file;
 }
 
-module std::io @if(!env::LIBC);
+module std::io @feat(!LIBC);
 
 File stdin_file;
 File stdout_file;

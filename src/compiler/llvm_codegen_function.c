@@ -4,12 +4,13 @@
 
 
 #include "llvm_codegen_internal.h"
+#include "compiler_tests/benchmark.h"
 
-static void llvm_append_xxlizer(GenContext *c, unsigned  priority, bool is_initializer, LLVMValueRef function);
+static void llvm_append_xxlizer(GenContext *c, int  priority, bool is_initializer, LLVMValueRef function);
 static inline void llvm_emit_return_value(GenContext *context, LLVMValueRef value);
-static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, unsigned *index, AlignSize alignment);
-static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIArgInfo *info, unsigned *index);
-static inline void llvm_emit_func_parameter(GenContext *context, Decl *decl, ABIArgInfo ***abi_info_ref, unsigned *index, unsigned real_index);
+static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, int *index, AlignSize alignment);
+static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIArgInfo *info, int *index);
+static inline void llvm_emit_func_parameter(GenContext *context, Decl *decl, ABIArgInfo ***abi_info_ref, int *index, int real_index);
 static inline void llvm_emit_body(GenContext *c, LLVMValueRef function, FunctionPrototype *prototype, Signature *signature, Ast *body, Decl *decl, bool is_naked);
 
 
@@ -72,14 +73,14 @@ void llvm_emit_block(GenContext *c, LLVMBasicBlockRef next_block)
 	c->current_block = next_block;
 }
 
-static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, unsigned *index, AlignSize alignment)
+static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, int *index, AlignSize alignment)
 {
 	switch (type->type_kind)
 	{
 		case TYPE_ARRAY:
 		case VECTORS:
 		{
-			for (unsigned i = 0; i < type->array.len; i++)
+			for (int i = 0; i < type->array.len; i++)
 			{
 				AlignSize element_align;
 				LLVMValueRef target = llvm_emit_array_gep_raw(c, ref, type->array.base, i, alignment, &element_align);
@@ -98,6 +99,17 @@ static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, u
 			}
 			break;
 		}
+		case TYPE_SLICE:
+		{
+			LLVMTypeRef slice_type = llvm_get_type(c, type);
+			for (int i = 0; i < 2; i++)
+			{
+				AlignSize element_align;
+				LLVMValueRef target = llvm_emit_struct_gep_raw(c, ref, slice_type, i, alignment, &element_align);
+				llvm_store_to_ptr_raw_aligned(c, target, llvm_get_next_param(c, index), element_align);
+			}
+			break;
+		}
 		case TYPE_UNION:
 		{
 			Type *largest_type = type_find_largest_union_element(type);
@@ -111,13 +123,13 @@ static void llvm_expand_from_args(GenContext *c, Type *type, LLVMValueRef ref, u
 	}
 }
 
-LLVMValueRef llvm_get_next_param(GenContext *c, unsigned *index)
+LLVMValueRef llvm_get_next_param(GenContext *c, int *index)
 {
 	return LLVMGetParam(c->cur_func.ref, (*index)++);
 }
 
 
-static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl, ABIArgInfo *info, unsigned *index)
+static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl, ABIArgInfo *info, int *index)
 {
 	switch (info->kind)
 	{
@@ -153,20 +165,29 @@ static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl,
 			// Realign to best alignment.
 			if (pref_align > decl_alignment) decl_alignment = decl->alignment = pref_align;
 			AlignSize hi_offset = aligned_offset(llvm_store_size(c, lo), hi_alignment);
-			ASSERT(hi_offset + llvm_store_size(c, hi) <= type_size(decl->type));
 
 			// Emit decl
 			llvm_emit_and_set_decl_alloca(c, decl);
-			LLVMValueRef addr = decl->backend_ref;
+
+			bool overflow = hi_offset + llvm_store_size(c, hi) > type_size(decl->type);
+			LLVMValueRef coerce_addr = overflow
+					? llvm_emit_alloca(c, llvm_get_coerce_type(c, info), decl_alignment, "coerce")
+					: NULL;
+			LLVMValueRef addr = coerce_addr ? coerce_addr : decl->backend_ref;
 
 			// Store it in the lo position.
 			llvm_store_to_ptr_raw_aligned(c, addr, llvm_get_next_param(c, index), decl_alignment);
 
-			// Calculate the address
+			// Calculate the address.
 			addr = llvm_emit_pointer_inbounds_gep_raw(c, addr, LLVMConstInt(c->size_type, hi_offset / hi_aligned_size, false), llvm_abi_size(c, hi));
 
-			// Store it in the hi location
+			// Store it in the hi position.
 			llvm_store_to_ptr_raw_aligned(c, addr, llvm_get_next_param(c, index), type_min_alignment(decl_alignment, hi_offset));
+
+			if (coerce_addr)
+			{
+				llvm_emit_memcpy(c, decl->backend_ref, decl_alignment, coerce_addr, decl_alignment, type_size(decl->type));
+			}
 			return;
 		}
 		case ABI_ARG_DIRECT:
@@ -176,21 +197,7 @@ static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl,
 			if (decl->var.not_null && safe_mode_enabled())
 			{
 				LLVMValueRef is_null = LLVMBuildIsNull(c->builder, param_value, "");
-				scratch_buffer_clear();
-				if (decl->name)
-				{
-					scratch_buffer_printf("Reference parameter '%s' was passed a null pointer argument.", decl->name);
-				}
-				else
-				{
-					// This is currently not possible, but let's handle it anyway.
-					scratch_buffer_append("A null pointer argument was passed to a '&' parameter.");
-				}
-				llvm_emit_panic_on_true(c,
-										is_null,
-										scratch_buffer_to_string(),
-										decl->loc,
-										NULL, NULL, NULL);
+				llvm_emit_panic_on_true(c, is_null, PANIC_FN_REF_PARAM, decl->loc, decl->name ? decl->name : "(anon)", NULL, NULL);
 			}
 			if (!decl->var.is_written && !decl->var.is_addr && !llvm_use_accurate_debug_info(c))
 			{
@@ -214,7 +221,7 @@ static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl,
 
 			AlignSize decl_alignment = decl->alignment;
 			// Store each expanded parameter.
-			for (unsigned idx = 0; idx < info->direct_struct_expand; idx++)
+			for (int idx = 0; idx < info->direct_struct_expand; idx++)
 			{
 				AlignSize align;
 				LLVMValueRef element_ptr = llvm_emit_struct_gep_raw(c, cast, coerce_type, idx, decl_alignment, &align);
@@ -259,7 +266,7 @@ static inline void llvm_process_parameter_value_inner(GenContext *c, Decl *decl,
 	}
 }
 
-static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIArgInfo *info, unsigned *index)
+static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIArgInfo *info, int *index)
 {
 	switch (info->rewrite)
 	{
@@ -277,7 +284,7 @@ static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIAr
 			if (decl->is_value)
 			{
 				llvm_value_rvalue(c, &value);
-				decl->backend_value = value.value;
+				decl->backend_value = llvm_value_raw(value);
 			}
 			else
 			{
@@ -288,18 +295,22 @@ static inline void llvm_process_parameter_value(GenContext *c, Decl *decl, ABIAr
 			break;
 		}
 		case PARAM_RW_EXPAND_ELEMENTS:
-			TODO;
+			ASSERT(type_flatten(decl->type)->type_kind == TYPE_SLICE && "Only slices are expanded.");
+			llvm_emit_and_set_decl_alloca(c, decl);
+			llvm_expand_from_args(c, type_flatten(decl->type), decl->backend_ref, index, decl->alignment);
+			break;
 	}
 }
-static inline void llvm_emit_func_parameter(GenContext *context, Decl *decl, ABIArgInfo ***abi_info_ref, unsigned *index, unsigned real_index)
+static inline void llvm_emit_func_parameter(GenContext *context, Decl *decl, ABIArgInfo ***abi_info_ref, int *index, int real_index)
 {
 	ASSERT(decl->decl_kind == DECL_VAR && decl->var.kind == VARDECL_PARAM);
 
 	ABIArgInfo *info = *((*abi_info_ref)++);
 	llvm_process_parameter_value(context, decl, info, index);
-	if (llvm_use_debug(context))
+	if (info->rewrite == PARAM_RW_EXPAND_ELEMENTS) (*abi_info_ref)++;
+	if (llvm_use_debug_variables(context))
 	{
-		llvm_emit_debug_parameter(context, decl, real_index);
+		llvm_emit_debug_parameter(context, decl, real_index, context->debug.function);
 	}
 }
 
@@ -356,7 +367,7 @@ void llvm_emit_return_abi(GenContext *c, BEValue *return_value, BEValue *optiona
 
 		if (return_value && prototype->ret_rewrite == RET_OPTIONAL_VALUE)
 		{
-			ASSERT(return_value->value);
+			ASSERT(return_value->kind == BE_PAIR || llvm_value_raw(*return_value));
 			llvm_store_to_ptr_aligned(c, c->return_out, return_value, type_alloca_alignment(return_value->type));
 		}
 		return_out = c->optional_out;
@@ -389,7 +400,7 @@ void llvm_emit_return_abi(GenContext *c, BEValue *return_value, BEValue *optiona
 			// Pick the return as an address.
 			assert(return_value);
 			llvm_value_addr(c, return_value);
-			LLVMValueRef addr = return_value->value;
+			LLVMValueRef addr = llvm_value_raw(*return_value);
 			AlignSize align = return_value->alignment;
 			LLVMValueRef lo = llvm_load(c, llvm_get_type(c, info->coerce_expand.lo), addr, align, "");
 			LLVMTypeRef type2 = llvm_coerce_expand_hi_offset(c, &addr, info, &align);
@@ -465,7 +476,7 @@ void llvm_emit_function_body(GenContext *c, Decl *decl)
 	ASSERT(decl->backend_ref);
 	if (decl->func_decl.attr_init || (decl->func_decl.attr_finalizer && compiler.platform.object_format == OBJ_FORMAT_MACHO))
 	{
-		llvm_append_xxlizer(c, decl->func_decl.priority, decl->func_decl.attr_init, decl->backend_ref);
+		llvm_append_xxlizer(c, (int)decl->func_decl.priority, decl->func_decl.attr_init, decl->backend_ref);
 	}
 	if (decl->func_decl.attr_finalizer && compiler.platform.object_format != OBJ_FORMAT_MACHO)
 	{
@@ -481,13 +492,19 @@ void llvm_emit_function_body(GenContext *c, Decl *decl)
 		LLVMBuildCall2(builder, c->atexit_type, atexit, args, 1, "");
 		LLVMBuildRetVoid(builder);
 		LLVMDisposeBuilder(builder);
-		llvm_append_xxlizer(c, decl->func_decl.priority, true, func);
+		llvm_append_xxlizer(c, (int)decl->func_decl.priority, true, func);
 	}
+	bool track_time = compiler.build.collect_stats_lists;
+	BenchTime start = track_time ? benchstart() : (BenchTime){ 0 };
 	llvm_emit_body(c,
 	               decl->backend_ref,
 	               type_get_resolved_prototype(decl->type),
 	               &decl->func_decl.signature,
 	               astptr(decl->func_decl.body), decl, decl->func_decl.attr_naked);
+	if (compiler.build.collect_stats)
+	{
+		llvm_stats_record_function(decl, (int)LLVMGetFunctionInstructionCount(decl->backend_ref), track_time ? benchmark(start) : 0);
+	}
 }
 
 
@@ -518,7 +535,7 @@ void llvm_emit_body(GenContext *c, LLVMValueRef function, FunctionPrototype *pro
 	LLVMValueRef alloca_point = LLVMBuildAlloca(c->builder, LLVMInt32TypeInContext(c->context), "alloca_point");
 	c->alloca_point = alloca_point;
 
-	unsigned arg = 0;
+	int arg = 0;
 
 
 	DebugScope scope;
@@ -563,6 +580,7 @@ void llvm_emit_body(GenContext *c, LLVMValueRef function, FunctionPrototype *pro
 	LLVMSetCurrentDebugLocation2(c->builder, NULL);
 
 	AstId current = body->compound_stmt.first_stmt;
+
 	while (current)
 	{
 		llvm_emit_stmt(c, ast_next(&current));
@@ -573,8 +591,27 @@ void llvm_emit_body(GenContext *c, LLVMValueRef function, FunctionPrototype *pro
 	// Insert a return (and defer) if needed.
 	if (c->current_block && !LLVMGetBasicBlockTerminator(c->current_block))
 	{
+		SourceLoc *loc = sourcelocptr(body->loc);
+		SourceLoc loc_copy = *loc;
+		if (c->debug.builder)
+		{
+			File *file = source_file_by_id(loc_copy.file_id);
+			for (uint32_t i = 0; i < loc_copy.length - 1; i++)
+			{
+				loc_copy.offset++;
+				loc_copy.col++;
+				if (file->contents[loc_copy.offset] == '\n')
+				{
+					loc_copy.col = 0;
+					loc_copy.row++;
+				}
+			}
+			loc_copy.length = 1;
+			llvm_emit_debug_location(c, make_loc(loc_copy));
+		}
 		if (!is_naked)
 		{
+
 			llvm_emit_return_implicit(c);
 		}
 		else
@@ -609,20 +646,11 @@ void llvm_emit_body(GenContext *c, LLVMValueRef function, FunctionPrototype *pro
 		c->debug.block_stack = NULL;
 		LLVMDIBuilderFinalizeSubprogram(c->debug.builder, c->debug.function);
 	}
-	if (compiler.build.print_large_functions)
-	{
-		unsigned instruction_count = LLVMGetFunctionInstructionCount(function);
-		if (instruction_count > 5000)
-		{
-			eprintf("%8u instructions found in %s:%s (%s) - function is very long.\n", instruction_count, decl->unit->module->name->module,
-				decl->name, decl->unit->file->full_path);
-		}
-	}
 	c->builder = prev_builder;
 	c->cur_func.ref = prev_function;
 }
 
-static void llvm_append_xxlizer(GenContext *c, unsigned  priority, bool is_initializer, LLVMValueRef function)
+static void llvm_append_xxlizer(GenContext *c, int priority, bool is_initializer, LLVMValueRef function)
 {
 	LLVMValueRef **array_ref = is_initializer ? &c->constructors : &c->destructors;
 	LLVMValueRef vals[3] = { llvm_const_int(c, type_int, priority), function, llvm_get_zero(c, type_voidptr) };
@@ -636,15 +664,13 @@ void llvm_emit_dynamic_functions(GenContext *c, Decl **funcs)
 	if (!len) return;
 	if (compiler.platform.object_format == OBJ_FORMAT_MACHO)
 	{
-		LLVMTypeRef types[3] = { c->ptr_type, c->ptr_type, c->typeid_type };
+		LLVMTypeRef types[3] = { c->ptr_type, c->typeid_type, c->selector_type };
 		LLVMTypeRef entry_type = LLVMStructTypeInContext(c->context, types, 3, false);
 		LLVMValueRef *entries = VECNEW(LLVMValueRef, len);
 		FOREACH(Decl *, func, funcs)
 		{
-			Type *type = typeget(func->func_decl.type_parent);
-			Decl *proto = declptrzero(func->func_decl.interface_method);
-			LLVMValueRef proto_ref = proto ? llvm_get_ref(c, proto) : llvm_get_selector(c, func->name);
-			LLVMValueRef vals[3] = {llvm_get_ref(c, func), proto_ref, llvm_get_typeid(c, type)};
+			Type *type = decl_find_method_target(func)->type;
+			LLVMValueRef vals[3] = { llvm_get_ref(c, func), llvm_get_typeid(c, type), llvm_get_selector_hash(c, func->name) };
 			LLVMValueRef entry = LLVMConstNamedStruct(entry_type, vals, 3);
 			vec_add(entries, entry);
 		}
@@ -654,7 +680,7 @@ void llvm_emit_dynamic_functions(GenContext *c, Decl **funcs)
 		LLVMSetLinkage(global, LLVMInternalLinkage);
 		LLVMSetInitializer(global, array);
 		LLVMSetSection(global, "__DATA,__c3_dynamic");
-		LLVMSetAlignment(global, llvm_abi_alignment(c, c->xtor_entry_type));
+		LLVMSetAlignment(global, llvm_abi_alignment(c, entry_type));
 		return;
 	}
 
@@ -668,24 +694,21 @@ void llvm_emit_dynamic_functions(GenContext *c, Decl **funcs)
 	LLVMBuilderRef builder = llvm_create_function_entry(c, initializer, &last_block);
 	FOREACH(Decl *, decl, funcs)
 	{
-		Type *type = typeget(decl->func_decl.type_parent);
+		Type *type = decl_find_method_target(decl)->type;
 		scratch_buffer_clear();
 		scratch_buffer_append("$ct.dyn.");
 		scratch_buffer_set_extern_decl_name(decl, false);
 		LLVMValueRef global = llvm_add_global_raw(c, scratch_buffer_copy(), c->dtable_type, 0);
 		llvm_set_weak(c, global);
-		Decl *proto = declptrzero(decl->func_decl.interface_method);
-		LLVMValueRef proto_ref = proto ? llvm_get_ref(c, proto) : llvm_get_selector(c, decl->name);
-
 		LLVMValueRef all_one_ptr = LLVMConstAllOnes(llvm_get_type(c, type_uptr));
 		all_one_ptr = LLVMBuildIntToPtr(builder, all_one_ptr, c->ptr_type, "");
-		LLVMValueRef vals[3] = {llvm_get_ref(c, decl), proto_ref, all_one_ptr};
+		LLVMValueRef vals[3] = { llvm_get_ref(c, decl), all_one_ptr, llvm_get_selector_hash(c, decl->name) };
 		LLVMSetInitializer(global, LLVMConstNamedStruct(c->dtable_type, vals, 3));
 
 		LLVMBasicBlockRef check = llvm_basic_block_new(c, "dtable_check");
 		LLVMBasicBlockRef skip = llvm_basic_block_new(c, "dtable_skip");
 
-		LLVMValueRef check_ptr = LLVMBuildStructGEP2(builder, c->dtable_type, global, 2, "check_dtable_ref");
+		LLVMValueRef check_ptr = LLVMBuildStructGEP2(builder, c->dtable_type, global, 1, "check_dtable_ref");
 		LLVMValueRef load_check = LLVMBuildLoad2(builder, c->ptr_type, check_ptr, "next_val");
 		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, load_check, all_one_ptr, ""), check, skip);
 
@@ -705,7 +728,7 @@ void llvm_emit_dynamic_functions(GenContext *c, Decl **funcs)
 
 		// Check if null
 		LLVMValueRef is_null = LLVMBuildICmp(builder, LLVMIntEQ, load_dtable, LLVMConstNull(c->ptr_type), "");
-		LLVMValueRef next_ptr = LLVMBuildStructGEP2(builder, c->dtable_type, load_dtable, 2, "next_dtable_ref");
+		LLVMValueRef next_ptr = LLVMBuildStructGEP2(builder, c->dtable_type, load_dtable, 1, "next_dtable_ref");
 		// Grab new pointer
 		LLVMAddIncoming(phi, &next_ptr, &check, 1);
 
@@ -736,6 +759,7 @@ void llvm_emit_dynamic_functions(GenContext *c, Decl **funcs)
 void llvm_emit_function_decl(GenContext *c, Decl *decl)
 {
 	ASSERT_SPAN(decl, decl->decl_kind == DECL_FUNC);
+	if (decl->func_decl.attr_interface_method) return;
 	// Resolve function backend type for function.
 	decl_append_links_to_global_during_codegen(decl);
 	LLVMValueRef function = llvm_get_ref(c, decl);

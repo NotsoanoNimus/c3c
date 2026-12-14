@@ -1,4 +1,5 @@
 #include "sema_internal.h"
+#include "compiler_tests/benchmark.h"
 
 static inline void mangle_type_param(Type *type, bool mangled)
 {
@@ -69,7 +70,7 @@ static void sema_generate_parameter_suffix_to_scratch(Expr **params, bool mangle
 			}
 			else
 			{
-				char *maybe_neg = &scratch_buffer.str[scratch_buffer.len];
+				char *maybe_neg = scratch_buffer_end_ptr();
 				if (type->type_kind == TYPE_I128 || type->type_kind == TYPE_U128)
 				{
 					char *str = int_to_str(param->const_expr.ixx, 10, false);
@@ -105,7 +106,7 @@ static bool sema_analyse_generic_module_contracts(SemaContext *c, Module *module
 	{
 		SemaContext temp_context;
 		InliningSpan *old_span = c->inlined_at;
-		InliningSpan new_span = { .prev = old_span, .loc = invocation_loc };
+		InliningSpan new_span = { .prev = old_span, .loc = invocation_loc, .instance = instance };
 		SemaContext *new_context = context_transform_for_eval(c, &temp_context, module->units[0]);
 		Decl *old_generic_instance = new_context->generic_instance;
 		InliningSpan *old_inlined_at = new_context->inlined_at;
@@ -121,15 +122,16 @@ static bool sema_analyse_generic_module_contracts(SemaContext *c, Module *module
 			{
 				sema_error_at(c, param_loc,
 				              "Parameter(s) would violate constraint: %s.",
-				              contract->contract_expr.comment);
+				              contract_to_message(contract, false));
 			}
 			else
 			{
 				sema_error_at(c, param_loc, "Parameter(s) failed validation: %s",
-				              contract->contract_expr.expr_string);
+				              contract_to_message(contract, false));
 			}
 			FAIL:
 			new_context->inlined_at = old_inlined_at;
+			new_context->generic_instance = old_generic_instance;
 			sema_context_destroy(&temp_context);
 			return false;
 		}
@@ -140,12 +142,12 @@ static bool sema_analyse_generic_module_contracts(SemaContext *c, Module *module
 	return true;
 }
 
-Decl *sema_generate_parameterized_identifier(SemaContext *context, Decl *generic, Decl *alias, Expr **params, Decl **param_decls, const char *suffix, const char *csuffix, SourceLocId
-                                             invocation_loc, SourceLocId loc)
+static Decl *generate_parameterized_identifier(SemaContext *context, Decl *generic, Decl *alias, Expr **params, Decl **param_decls, const char *suffix, const char *csuffix, SourceLocId
+                                              invocation_loc, SourceLocId loc)
 {
 	Module *module = alias->unit->module;
 	Decl *instance = NULL;
-	unsigned id = generic->generic_decl.id;
+	int id = generic->generic_decl.id;
 	FOREACH(Decl *, g, alias->unit->module->generic_sections)
 	{
 		if (g->generic_decl.id != id) continue;
@@ -163,7 +165,19 @@ FOUND:;
 	{
 		DEBUG_LOG("Generate generic instance %s", csuffix);
 		if (compiler.context.errors_found) return poisoned_decl;
-		instance = decl_new(DECL_GENERIC_INSTANCE, csuffix, generic->loc);
+		instance = decl_new(DECL_GENERIC_INSTANCE, csuffix, invocation_loc);
+		Decl *root = context->generic_instance;
+		if (root && root->decl_kind != DECL_GENERIC_INSTANCE) root = NULL;
+		if (root)
+		{
+			if (root->instance_decl.spawn_root) root = declptr(root->instance_decl.spawn_root);
+			if (++root->instance_decl.spawn_count > (int)compiler.build.max_generic_instances)
+			{
+				sema_error_at(context, invocation_loc, "This generic instantiation would create more than %u instances, it is probably recursive. You can change this limit using '--max-generic-instances'.", compiler.build.max_generic_instances);
+				return poisoned_decl;
+			}
+			instance->instance_decl.spawn_root = declid(root);
+		}
 		FOREACH_IDX(i, const char *, param_name, generic->generic_decl.parameters)
 		{
 			Decl *decl;
@@ -264,23 +278,33 @@ FOUND:;
 		}
 		FOREACH(Decl *, decl, copied)
 		{
+			if (!decl_ok(decl)) continue;
 			if (decl->unit->module->stage < ANALYSIS_DECLS) continue;
+			if (decl->unit->module->stage <= ANALYSIS_DECLS_CHECK_GENERICS)
+			{
+				vec_add(compiler.context.unregistered_generic_decls, decl);
+				continue;
+			}
 			SemaContext context_gen;
 			sema_context_init(&context_gen, decl->unit);
 			DynamicScope empty = { .depth = 0 };
 			context_gen.active_scope = empty;
-			sema_analyse_decl(&context_gen, decl);
-			context_gen.generic_instance = instance;
-			sema_analyse_inner_func_ptr(&context_gen, decl);
-			FOREACH(TypeInfo *, info, decl->unit->check_type_variable_array)
+			if (sema_analyse_decl(&context_gen, decl))
 			{
-				sema_check_type_variable_array(&context_gen, info);
+				context_gen.generic_instance = instance;
+				sema_analyse_inner_func_ptr(&context_gen, decl);
+				if (!decl_ok(decl)) continue;
+				FOREACH(TypeInfo *, info, decl->unit->check_type_variable_array)
+				{
+					if (!sema_check_type_variable_array(&context_gen, info)) break;
+				}
 			}
 			sema_context_destroy(&context_gen);
 		}
 		if (compiler.context.errors_found) return poisoned_decl;
 		FOREACH(Decl *, decl, copied)
 		{
+			if (!decl_ok(decl)) continue;
 			if (decl->unit->module->stage < ANALYSIS_FUNCTIONS) continue;
 			SemaContext context_gen;
 			switch (decl->decl_kind)
@@ -333,11 +357,53 @@ FOUND:;
 	}
 	else
 	{
-		if (!sema_analyse_decl(context, symbol)) return poisoned_decl;
+		if (unit->module->stage > ANALYSIS_DECLS_CHECK_GENERICS)
+		{
+			if (!sema_analyse_decl(context, symbol)) return poisoned_decl;
+		}
 	}
-	unit_register_external_symbol(context, symbol);
 	return symbol;
 
+}
+
+static void sema_note_generic_group(Decl *alias, Decl *generic)
+{
+	Module *module = alias->unit->module;
+	int sections = 0;
+	int decl_sections = 0;
+	int names = 0;
+	scratch_buffer_clear();
+	FOREACH(Decl *, g, module->generic_sections)
+	{
+		if (g->generic_decl.id != generic->generic_decl.id) continue;
+		sections++;
+		decl_sections++;
+		FOREACH(CompilationUnit *, unit, module->units)
+		{
+			if (unit->default_generic_section == g)
+			{
+				decl_sections--;
+				break;
+			}
+		}
+		FOREACH(Decl *, decl, g->generic_decl.decls)
+		{
+			if (!decl->name || (decl_is_fn_macro(decl) && decl->func_decl.type_parent)) continue;
+			if (++names > 5) continue;
+			if (names > 1) scratch_buffer_append(", ");
+			scratch_buffer_printf("'%s'", decl->name);
+		}
+	}
+	if (sections < 2 || !decl_sections || names < 2) return;
+	if (names > 5) scratch_buffer_printf(" and %d more", names - 5);
+	scratch_buffer_append(" share the generic parameter names (");
+	FOREACH_IDX(i, const char *, param, generic->generic_decl.parameters)
+	{
+		if (i) scratch_buffer_append(", ");
+		scratch_buffer_append(param);
+	}
+	scratch_buffer_append(") and are always instantiated together. Using different parameter names will separate them.");
+	sema_note_prev_at(alias->loc, "%s", scratch_buffer_to_string());
 }
 
 Decl *sema_analyse_parameterized_identifier(SemaContext *context, Path *decl_path, const char *name, SourceLocId loc,
@@ -347,9 +413,15 @@ Decl *sema_analyse_parameterized_identifier(SemaContext *context, Path *decl_pat
 	if (!alias) return poisoned_decl;
 	ASSERT_AT(invocation_loc, alias->is_template && alias->generic_id);
 	Decl *generic = declptr(alias->generic_id);
-	unsigned parameter_count = vec_size(generic->generic_decl.parameters);
+	if (compiler.generic_depth > MAX_GENERIC_DEPTH)
+	{
+		sema_error_at(context, invocation_loc, "Generic resolution of '%s' has become deeply nested, it was aborted after reaching %d recursions.", name, MAX_GENERIC_DEPTH);
+		sema_note_generic_group(alias, generic);
+		return poisoned_decl;
+	}
+	int parameter_count = vec_size(generic->generic_decl.parameters);
 	ASSERT(parameter_count > 0);
-	unsigned count = vec_size(params);
+	int count = vec_size(params);
 	if (parameter_count != count)
 	{
 		if (!count)
@@ -402,7 +474,7 @@ Decl *sema_analyse_parameterized_identifier(SemaContext *context, Path *decl_pat
 			}
 			if (!sema_analyse_ct_expr(context, param)) return poisoned_decl;
 			Type *type = param->type->canonical;
-			if (type->type_kind == TYPE_TYPEDEF || type->type_kind == TYPE_CONSTDEF) type = type_flatten(type);
+			if (type->type_kind == TYPE_TYPEDEF || type->type_kind == TYPE_CONSTSET) type = type_flatten(type);
 			if (IS_OPTIONAL(param))
 			{
 				RETURN_VAL_SEMA_ERROR(poisoned_decl, param, "The parameter may never be an optional value.");
@@ -417,6 +489,27 @@ Decl *sema_analyse_parameterized_identifier(SemaContext *context, Path *decl_pat
 		}
 	}
 	sema_generate_parameter_suffix_to_scratch(params, true);
+	if (scratch_buffer_len() > MAX_GENERIC_SUFFIX)
+	{
+		sema_error_at(context, invocation_loc, "The generic declaration is too deeply nested and is possibly recursive.");
+		return poisoned_decl;
+	}
 	const char *suffix = scratch_buffer_interned();
 	return sema_generate_parameterized_identifier(context, generic, alias, params, NULL, NULL, suffix, invocation_loc, loc);
+}
+
+Decl *sema_generate_parameterized_identifier(SemaContext *context, Decl *generic, Decl *alias, Expr **params, Decl **param_decls, const char *suffix, const char *csuffix, SourceLocId
+                                             invocation_loc, SourceLocId loc)
+{
+	// Only time the outermost instantiation, the nested ones are part of it.
+	if (!compiler.build.collect_stats || compiler.stats.generic_depth)
+	{
+		return generate_parameterized_identifier(context, generic, alias, params, param_decls, suffix, csuffix, invocation_loc, loc);
+	}
+	compiler.stats.generic_depth++;
+	BenchTime start = benchstart();
+	Decl *decl = generate_parameterized_identifier(context, generic, alias, params, param_decls, suffix, csuffix, invocation_loc, loc);
+	compiler.stats.generic_time += benchmark(start);
+	compiler.stats.generic_depth--;
+	return decl;
 }

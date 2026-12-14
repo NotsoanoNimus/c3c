@@ -73,8 +73,6 @@ fn QuaternionNumber QuaternionNumber.conjugate(self) => { -self.v.x, -self.v.y, 
 
 fn QuaternionNumber QuaternionNumber.slerp(self, QuaternionNumber q2, Real amount)
 {
-	QuaternionNumber result = {};
-
 	Real[<4>] q2v = q2.v;
 	Real cos_half_theta = self.v.dot(q2v);
 
@@ -124,10 +122,10 @@ fn QuaternionNumber from_euler(Real pitch, Real yaw, Real roll)
 	Real z1 = math::sin(roll / 2);
 
 	return {
-		x1*y0*z0 - x0*y1*z1,
-		x0*y1*z0 + x1*y0*z1,
-		x0*y0*z1 - x1*y1*z0,
-		x0*y0*z0 + x1*y1*z1
+		x1 * y0 * z0 - x0 * y1 * z1,
+		x0 * y1 * z0 + x1 * y0 * z1,
+		x0 * y0 * z1 - x1 * y1 * z0,
+		x0 * y0 * z0 + x1 * y1 * z1
 	};
 }
 
@@ -222,21 +220,12 @@ macro into_matrix(QuaternionNumber* q, $Type) @private
 	var z = rotation.k;
 	var w = rotation.l;
 
-	$if $feature(OLD_MATRIX):
-	return ($Type) {
-		1 - 2*y*y - 2*z*z,     2*x*y - 2*z*w,     2*x*z + 2*y*w,   0,
-			2*x*y + 2*z*w, 1 - 2*x*x - 2*z*z,     2*y*z - 2*x*w,   0,
-			2*x*z - 2*y*w,     2*y*z + 2*x*w, 1 - 2*x*x - 2*y*y,   0,
-					  0.0,               0.0,               0.0, 1.0,
-	};
-	$else
 	return ($Type) { .m = {
 		1 - 2*y*y - 2*z*z,   2*x*y + 2*z*w,     2*x*z - 2*y*w,   0,
 		2*x*y - 2*z*w,       1 - 2*x*x - 2*z*z, 2*y*z + 2*x*w,   0,
 		2*x*z + 2*y*w,       2*y*z - 2*x*w,     1 - 2*x*x - 2*y*y, 0,
 		0.0,                 0.0,               0.0,             1.0,
 	} };
-	$endif
 }
 
 const QUATERNION_EPSILON @private = Real::kind == FLOAT ? math::FLOAT_VECTOR_EPSILON : math::DOUBLE_VECTOR_EPSILON;

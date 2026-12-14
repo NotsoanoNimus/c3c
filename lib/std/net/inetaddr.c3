@@ -77,7 +77,7 @@ fn InetAddress? ipv6_from_str(String s)
 	bool last_was_colon, found_zero;
 	int current = -1;
 	InetAddress addr = { .is_ipv6 = true };
-	foreach (i, c : s)
+	foreach (c : s)
 	{
 		if (c == ':')
 		{
@@ -98,7 +98,7 @@ fn InetAddress? ipv6_from_str(String s)
 			// Check that this is the first ::
 			if (found_zero) return INVALID_IP_STRING~;
 			// Also check that the zeroed section is at least 2
-			if (zero_segment_len < 2) return INVALID_IP_STRING~;
+			if (zero_segment_len < 1) return INVALID_IP_STRING~;
 			// Skip (will be zero by default
 			index += zero_segment_len;
 			found_zero = true;
@@ -254,7 +254,7 @@ fn bool InetAddress.is_multicast_link_local(InetAddress* addr)
 <*
  @require port >= 0 && port <= 0xFFFF : "Invalid port"
 *>
-fn AddrInfo*? addrinfo(String host, int port, AIFamily ai_family, AISockType ai_socktype) @if(os::SUPPORTS_INET) => @pool()
+fn AddrInfo*? addrinfo(String host, int port, AIFamily ai_family, AISockType ai_socktype) @feat(WIN32, POSIX) => @pool()
 {
 	$if env::WIN32: //fn TcpServerSocket? listen() calls addrinfo() before setting os::start_wsa so we need this here
 		os::start_wsa()!;

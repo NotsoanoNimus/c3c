@@ -1,4 +1,4 @@
-module std::net::os @if(env::OPENBSD);
+module std::net::os @feat(OPENBSD);
 import libc;
 
 // for most of this, see OpenBSD /usr/include/sys/socket.h
@@ -72,7 +72,6 @@ const int SO_SNDTIMEO     = 0x1005;   // send timeout
 const int SO_RCVTIMEO     = 0x1006;   // receive timeout
 const int SO_ERROR        = 0x1007;   // get error status and clear
 const int SO_TYPE         = 0x1008;   // get socket type
-const int SO_NETPROC      = 0x1020;   // multiplex; network processing
 const int SO_RTABLE       = 0x1021;   // routing table to be used
 const int SO_PEERCRED     = 0x1022;   // get connect-time credentials
 const int SO_SPLICE       = 0x1023;   // splice data to other socket
@@ -106,4 +105,4 @@ const SOCK_NONBLOCK                 = 0x4000; // set O_NONBLOCK
 const SOCK_NONBLOCK_INHERIT         = 0x2000; // inherit O_NONBLOCK from listener
 const SOCK_DNS                      = 0x1000; // set SS_DNS
 
-const PLATFORM_O_NONBLOCK = SOCK_NONBLOCK;
+const PLATFORM_O_NONBLOCK = 0x04;

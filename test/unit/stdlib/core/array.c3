@@ -42,6 +42,15 @@ fn void contains()
 	assert(!array::contains(a, 15));
 }
 
+fn void contains_slice()
+{
+	int[10] a = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+	assert(array::contains_slice(a, (int[]) { 3, 4, 5 }));
+	assert(array::contains_slice(a, (int[]) { 7 }));
+	assert(!array::contains_slice(a, (int[]) { 9, 8 }));
+	assert(!array::contains_slice(a, (int[]) { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }));
+}
+
 fn void find()
 {
 	int[3] a = { 1, 2, 3 };
@@ -51,6 +60,15 @@ fn void find()
 	test::@error(array::index_of(a, 4), NOT_FOUND);
 }
 
+fn void find_slice()
+{
+	int[10] a = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+	test::eq(array::index_of_slice(a, (int[]) { 3, 4, 5 })!!, 3);
+	test::eq(array::index_of_slice(a, (int[]) { 0, 1 })!!, 0);
+	test::eq(array::index_of_slice(a, (int[]) { 9 })!!, 9);
+	test::@error(array::index_of_slice(a, (int[]) { 9, 8 }), NOT_FOUND);
+}
+
 fn void find_subarray()
 {
 	int[] a = { 1, 2, 3 };
@@ -58,6 +76,15 @@ fn void find_subarray()
 	assert(array::index_of(a, 1)!! == 0);
 	assert(array::index_of(a, 3)!! == 2);
 	assert(@catch(array::index_of(a, 4)) == NOT_FOUND);
+}
+
+fn void rindex_of()
+{
+	int[5] a = { 1, 2, 3, 2, 5 };
+	test::eq(array::rindex_of(a, 2)!!, 3);
+	test::eq(array::rindex_of(a, 1)!!, 0);
+	test::eq(array::rindex_of(a, 5)!!, 4);
+	test::@error(array::rindex_of(a, 99), NOT_FOUND);
 }
 
 fn void concat()
@@ -425,4 +452,32 @@ fn void unlace_list()
 	array::unlace(tmem, list.array_view(), &outl, &outr);
 	test::@check(outl.len == 3 && outl == (bool[]){ false, true, false });
 	test::@check(outr.len == 3 && outr == (bool[]){ false, false, false });
+}
+
+fn void slice2d()
+{
+	int[4][3] grid = {
+		{ 0, 1, 2, 3 },
+		{ 10, 11, 12, 13 },
+		{ 20, 21, 22, 23 },
+	};
+
+	Slice2d{int} full = array::slice2d(&grid);
+	test::eq(full.len(), 3);
+	test::eq(full.count(), 12);
+	test::@check(full[0] == (int[]){ 0, 1, 2, 3 });
+	test::@check(full[1] == (int[]){ 10, 11, 12, 13 });
+	test::eq(full.get_xy(2, 1), 12);
+	test::eq(full.get_coord({ 2, 1 }), 12);
+
+	// Sub-slice: rows 1-2, columns 1-2.
+	Slice2d{int} sub = array::slice2d(&grid, x: 1, xlen: 2, y: 1, ylen: 2);
+	test::eq(sub.len(), 2);
+	test::eq(sub.count(), 4);
+	test::eq(sub.get_xy(0, 0), 11);
+	test::eq(sub.get_xy(1, 1), 22);
+
+	// Slice2d wraps the original memory, so writes through it are visible in `grid`.
+	sub.set_xy(0, 0, 999);
+	test::eq(grid[1][1], 999);
 }

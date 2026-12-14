@@ -1,5 +1,5 @@
-module std::thread::os @if (!env::NATIVE_THREADING);
-import libc;
+module std::thread::os @feat(!POSIX & !WIN32);
+import libc, std::time;
 
 typedef NativeMutex = int;
 typedef NativeTimedMutex = int;
@@ -21,6 +21,15 @@ fn void native_thread_exit(int result)
 	$endif
 }
 
+fn void? NativeConditionVariable.init(&self) => NOT_IMPLEMENTED~;
+fn void NativeConditionVariable.destroy(&self) {}
+fn void NativeConditionVariable.signal(&self) {}
+fn void NativeConditionVariable.broadcast(&self) {}
+fn void? NativeConditionVariable.wait_until(&self, NativeMutex* mutex, Time time) {}
+fn void? NativeConditionVariable.wait(&self, NativeMutex* mutex) {}
+fn int? NativeThread.join(self) => 0;
+fn void? NativeThread.create(&self, ThreadFn thread_fn, void* arg, ThreadSettings settings) => NOT_IMPLEMENTED~;
+
 fn void NativeOnceFlag.call_once(&flag, OnceFn func)
 {
 	if (*flag == (NativeOnceFlag)0)
@@ -39,6 +48,7 @@ fn bool NativeMutex.is_initialized(&self)
 	return false;
 }
 
-macro void NativeMutex.lock(&mutex) => NOT_IMPLEMENTED~!!;
-macro bool NativeMutex.try_lock(&mutex) => NOT_IMPLEMENTED~!!;
-macro void NativeMutex.unlock(&mutex) => NOT_IMPLEMENTED~!!;
+fn void NativeMutex.lock(&mutex) => NOT_IMPLEMENTED~!!;
+fn bool NativeMutex.try_lock(&mutex) => NOT_IMPLEMENTED~!!;
+fn void NativeMutex.unlock(&mutex) => NOT_IMPLEMENTED~!!;
+fn void NativeMutex.destroy(&mutex) => NOT_IMPLEMENTED~!!;

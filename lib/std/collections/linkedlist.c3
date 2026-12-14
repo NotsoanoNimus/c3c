@@ -62,6 +62,7 @@ fn LinkedList* LinkedList.tinit(&self)
 fn bool LinkedList.is_initialized(&self) @inline => self.allocator != null;
 
 <*
+ @param [&in] self
  @require self.is_initialized()
 *>
 macro void linked_list_free_node(LinkedList* self, Node* node) @private
@@ -92,9 +93,28 @@ fn void LinkedList.push_front(&self, Type value)
 	self.size++;
 }
 
-fn void LinkedList.push_front_all(&self, Type[] value)
+<*
+ Push multiple elements to the front of the LinkedList, using push_front repeatedly.
+ This will reverse the ordering of the elements provided.
+ { 2, 3 } -> push_front_all { 0, 1 } => { 1, 0, 2, 3 }
+ Also see: LinkedList.prepend
+
+ @param [in] elements
+*>
+fn void LinkedList.push_front_all(&self, Type[] elements)
 {
-	foreach_r (v : value) self.push_front(v);
+	foreach (v : elements) self.push_front(v);
+}
+
+<*
+ Prepend the elements to the queue. { 2, 3 } -> prepend { 0, 1 } => { 0, 1, 2, 3 }
+ Also see: LinkedList.push_front_all.
+
+ @param [in] elements
+*>
+fn void LinkedList.prepend(&self, Type[] elements)
+{
+	foreach_r (v : elements) self.push_front(v);
 }
 
 fn void LinkedList.push(&self, Type value)
@@ -236,6 +256,7 @@ fn void LinkedList.insert_at(&self, sz index, Type element)
 	}
 }
 <*
+ @param [&inout] l
  @require succ != null
 *>
 fn void linked_list_link_before(LinkedList* l, Node *succ, Type value) @private
@@ -256,6 +277,7 @@ fn void linked_list_link_before(LinkedList* l, Node *succ, Type value) @private
 }
 
 <*
+ @param [&inout] l : "The list to unlink the first from"
  @require l._first != null
 *>
 fn void linked_list_unlink_first(LinkedList* l) @private
@@ -352,6 +374,7 @@ fn bool LinkedList.remove_last_match(&self, Type t)  @if(ELEMENT_IS_EQUATABLE)
 	return false;
 }
 <*
+ @param [&inout] self : "The list to unlink the last from"
  @require self._last != null
 *>
 fn void linked_list_unlink_last(LinkedList* self) @inline @private

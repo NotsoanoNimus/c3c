@@ -1,11 +1,10 @@
 # C3 Language
 <img src="https://c3-lang.org/assets/logo.svg" align="right" height="120" />
 
-C3 is a programming language that builds on the syntax and semantics of the C language,
-with the goal of evolving it while still retaining familiarity for C programmers.
+C3 is a general-purpose programming language for building fast native software:
+applications, games, tools, servers, libraries, and systems.
 
-It's an evolution, not a revolution: the C-like
-for programmers who like C.
+It's an evolution, not a revolution: familiar C syntax and semantics, modernized for everyday development.
 
 Precompiled binaries for the following operating systems are available:
 
@@ -16,7 +15,7 @@ Precompiled binaries for the following operating systems are available:
 
 To build the compiler from source instead, see the [instructions for building C3 from source](#building-c3-from-source).
 
-<h3 align="center"><a href="https://c3-lang.org">[Read the C3 Manual]</a></h3>
+<h3 align="center"><a href="https://c3-lang.org">[Read the C3 Manual]</a> <a href="https://learn-c3.org">[Try it out in the browser]</a></h3>
 
 ---
 
@@ -39,10 +38,9 @@ A non-curated list of user written projects and other resources can be found [he
 - Learning C3 should be easy for a C programmer.
 - Data is inert.
 - Avoid "big ideas" & the "more is better" fallacy.
-- Introduce some higher level conveniences where the value is great.
+- Evolve C into an ergonomic language for modern application development.
 
-C3 owes its inspiration to the [C2 language](http://c2lang.org): to iterate on top of C without trying to be a
-whole new language.
+C3 owes its inspiration to the [C2 language](http://c2lang.org): to iterate on top of C without inventing an entirely new language.
 
 ### Example code
 
@@ -54,8 +52,8 @@ module stack <Type>;
 
 struct Stack
 {
-    usz capacity;
-    usz size;
+    sz capacity;
+    sz size;
     Type* elems;
 }
 
@@ -69,7 +67,7 @@ fn void Stack.push(Stack* this, Type element)
     {
         this.capacity *= 2;
         if (this.capacity < 16) this.capacity = 16;
-        this.elems = realloc(this.elems, Type.sizeof * this.capacity);
+        this.elems = realloc(this.elems, Type::size * this.capacity);
     }
     this.elems[this.size++] = element;
 }
@@ -147,14 +145,13 @@ fn void main()
 - Associated enum data
 - No preprocessor
 - Less undefined behaviour and added runtime checks in "safe" mode
-- Limited operator overloading to enable userland dynamic arrays
-- Optional pre and post conditions
+- Optional pre- and post conditions
 
 ### Current status
 
-The current stable version of the compiler is **version 0.8.1**.
+The current stable version of the compiler is **version 0.8.7**.
 
-The upcoming 0.8.2 release will further refine the standard library.
+The upcoming 0.8.8 release will further refine the standard library and fix bugs.
 Follow the issues [here](https://github.com/c3lang/c3c/issues).
 
 If you have suggestions on how to improve the language, either [file an issue](https://github.com/c3lang/c3c/issues)
@@ -167,7 +164,7 @@ The compiler is currently verified to compile on Windows, MacOS, Linux, OpenBSD,
 | Platform                 | Native C3 compiler available? | Target supported        | Stack trace | Threads  | Sockets  | Inline asm |
 |--------------------------|-------------------------------|-------------------------|-------------|----------|----------|------------|
 | Win32 x64                | Yes                           | Yes + cross compilation | Yes         | Yes      | Yes      | Yes*       |
-| Win32 Aarch64            | Untested                      | Untested                | Untested    | Untested | Untested | Yes*       |
+| Win32 Aarch64            | Yes                           | Yes + cross compilation | Yes         | Yes      | Yes      | Yes*       |
 | MacOS x64                | Yes                           | Yes + cross compilation | Yes         | Yes      | Yes      | Yes*       |
 | MacOS Aarch64            | Yes                           | Yes + cross compilation | Yes         | Yes      | Yes      | Yes*       |
 | iOS Aarch64              | No                            | Untested                | Untested    | Yes      | Yes      | Yes*       |
@@ -449,7 +446,7 @@ called `hello_world` or `hello_world.exe`depending on platform.
 1. Make sure you have Visual Studio 17 2022 installed or alternatively install the "Buildtools for Visual Studio" (https://aka.ms/vs/17/release/vs_BuildTools.exe) and then select "Desktop development with C++"
 2. Install CMake
 3. Clone the C3C github repository: `git clone https://github.com/c3lang/c3c.git`
-4. Enter the C3C directory: `cd c3c`.
+4. Open Developer Command Prompt for VS (or run `vcvarsall.bat x64`) and enter the C3C directory: `cd c3c`.
 5. Set up the CMake build: `cmake --preset windows-vs-2022-release -D C3_FETCH_LLVM=ON`
 6. Build: `cmake --build --preset windows-vs-2022-release`
 
@@ -473,10 +470,13 @@ Building `c3c` using Visual Studio Code is also supported when using the `CMake 
 #### Compiling on Linux
 
 1. Install required build dependencies using your distribution's package manager:
-   - **Ubuntu / Debian:** `sudo apt-get install cmake git clang libcurl4-openssl-dev`
+   - **Ubuntu / Debian:** `sudo apt-get install cmake git clang libcurl4-openssl-dev liblld-21`
    - **Fedora:** `sudo dnf install cmake clang git libcurl-devel`
    - **Arch Linux:** `sudo pacman -S curl clang cmake git`
-   - **Void Linux:** `sudo xbps-install git cmake clang libcurl-devel`
+   - **Void Linux (glibc):** `sudo xbps-install git cmake make clang libcurl-devel`
+   - **Void Linux (musl):** `sudo xbps-install git cmake make clang libcurl-devel llvm23-devel lld23-devel libxml2-devel`
+   - **Alpine Linux:** `sudo apk add build-base cmake git curl-dev samurai zstd-static zstd-dev`
+   - **Chimera Linux:** `sudo apk add cmake git curl-devel ninja llvm-devel lld-devel`
    - *Other distributions: Install CMake, Git, a C compiler (like Clang), and libcurl development headers.*
 
 2. Clone the C3C repository and enter the directory:
@@ -490,6 +490,7 @@ Building `c3c` using Visual Studio Code is also supported when using the `CMake 
    ```bash
    cmake -B build -S . -DC3_FETCH_LLVM=ON -DCMAKE_BUILD_TYPE=Release
    ```
+   *(Note: On Chimera Linux or Void Linux (musl), omit `-DC3_FETCH_LLVM=ON` or pass `-DC3_FETCH_LLVM=OFF` to build using the system LLVM packages installed above).*
 
 4. Build the compiler:
    ```bash
@@ -543,19 +544,4 @@ Editor plugins can be found at https://github.com/c3lang/editor-plugins.
 
 A huge **THANK YOU** goes out to all contributors and sponsors.
 
-A special thank you to sponsors [Zack Puhl](https://github.com/NotsoanoNimus) and [konimarti](https://github.com/konimarti) for going the extra mile.
-
-And honorable mention goes to past sponsors:
-[Ygor Pontelo](https://github.com/ygorpontelo), [Simone Raimondi](https://github.com/SRaimondi),
-[Jan Válek](https://github.com/jan-valek), [Pierre Curto](https://github.com/pierrec),
-[Caleb-o](https://github.com/Caleb-o) and [devdad](https://github.com/devdad)
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=c3lang%2Fc3c&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=c3lang/c3c&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=c3lang/c3c&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=c3lang/c3c&type=date&legend=top-left" />
- </picture>
-</a>
+A special thank you to sponsors [Josh Ring](https://github.com/joshring) and [konimarti](https://github.com/konimarti) for going the extra mile.

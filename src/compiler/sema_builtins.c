@@ -89,6 +89,7 @@ static bool sema_check_alignment_expression(SemaContext *context, Expr *align, b
 	}
 	if (int_is_neg(align->const_expr.ixx)) RETURN_SEMA_ERROR(align, "Alignment must not be negative.");
 	if (!may_be_zero && align->const_expr.ixx.i.low == 0) RETURN_SEMA_ERROR(align, "Alignment must not be zero.");
+	if (align->const_expr.ixx.i.low > MAX_ALIGNMENT) RETURN_SEMA_ERROR(align, "Alignment must be less or equal to %lld.", (long long)MAX_ALIGNMENT);
 	return true;
 }
 
@@ -170,10 +171,10 @@ static bool sema_check_builtin_args(SemaContext *context, Expr **args, BuiltinAr
 static inline bool sema_expr_analyse_swizzle(SemaContext *context, Expr *expr, bool swizzle_two)
 {
 	Expr **args = expr->call_expr.arguments;
-	unsigned arg_count = vec_size(args);
+	int arg_count = vec_size(args);
 	bool optional = false;
 	int first_mask_value = swizzle_two ? 2 : 1;
-	for (unsigned i = 0; i < first_mask_value; i++)
+	for (int i = 0; i < first_mask_value; i++)
 	{
 		Expr *arg = args[i];
 		// Analyse the expressions
@@ -187,9 +188,9 @@ static inline bool sema_expr_analyse_swizzle(SemaContext *context, Expr *expr, b
 	if (swizzle_two && !sema_check_builtin_args_match(context, args, 2)) return false;
 
 	Type *flat = type_flatten(args[0]->type);
-	unsigned components = flat->array.len;
+	ArrayIndex components = flat->array.len;
 	if (swizzle_two) components *= 2;
-	for (unsigned i = first_mask_value; i < arg_count; i++)
+	for (int i = first_mask_value; i < arg_count; i++)
 	{
 		Expr *mask_val = args[i];
 		if (!sema_analyse_expr_rhs(context, type_int, mask_val, false, NULL, false)) return false;
@@ -197,10 +198,10 @@ static inline bool sema_expr_analyse_swizzle(SemaContext *context, Expr *expr, b
 		{
 			RETURN_SEMA_ERROR(mask_val, "The swizzle positions must be compile time constants.");
 		}
-		if (mask_val->const_expr.ixx.i.low >= components)
+		if (mask_val->const_expr.ixx.i.low >= (uint64_t)components)
 		{
 			if (components == 1) RETURN_SEMA_ERROR(mask_val, "The only possible swizzle position is 0.");
-			RETURN_SEMA_ERROR(mask_val, "The swizzle position must be in the range 0-%d.", components - 1);
+			RETURN_SEMA_ERROR(mask_val, "The swizzle position must be in the range 0-%lld.", (long long)(components - 1));
 		}
 	}
 	expr->type = type_add_optional(type_get_vector(type_get_indexed_type(args[0]->type), flat->type_kind, arg_count - first_mask_value), optional);
@@ -268,13 +269,13 @@ static bool sema_expr_analyse_compare_exchange(SemaContext *context, Expr *expr)
 static bool sema_expr_analyse_syscall(SemaContext *context, Expr *expr)
 {
 	Expr **args = expr->call_expr.arguments;
-	unsigned arg_count = vec_size(args);
+	int arg_count = vec_size(args);
 	if (arg_count > 7)
 	{
 		RETURN_SEMA_ERROR(args[7], "Only 7 arguments supported for $$syscall.");
 	}
 	bool optional = false;
-	for (unsigned i = 0; i < arg_count; i++)
+	for (int i = 0; i < arg_count; i++)
 	{
 		Expr *arg = args[i];
 		if (!sema_analyse_expr_rhs(context, type_uptr, arg, true, NULL, false)) return false;
@@ -296,7 +297,7 @@ static bool sema_expr_analyse_syscall(SemaContext *context, Expr *expr)
 	return true;
 }
 
-uint64_t rand_u64()
+uint64_t rand_u64(void)
 {
 	return ((uint64_t)rand() << 48) ^ ((uint64_t)rand() << 32) ^ ((uint64_t)rand() << 16) ^ rand();
 }
@@ -333,14 +334,28 @@ static bool sema_expr_analyse_str_replace(SemaContext *context, Expr *expr, Expr
 		RETURN_SEMA_ERROR(limit, "Expected a constant limit.");
 	}
 	const char *inner_str = arg->const_expr.bytes.ptr;
-	ArraySize len = arg->const_expr.bytes.len;
+	ArrayIndex len = arg->const_expr.bytes.len;
 	const char *pattern_str = pattern->const_expr.bytes.ptr;
-	ArraySize pattern_len = pattern->const_expr.bytes.len;
+	ArrayIndex pattern_len = pattern->const_expr.bytes.len;
 	const char *replace_str = replace->const_expr.bytes.ptr;
-	ArraySize limit_int = int_ucomp(limit->const_expr.ixx, MAX_ARRAY_SIZE, BINARYOP_GT) ? 0 : limit->const_expr.ixx.i.low;
+	ArrayIndex limit_int = int_ucomp(limit->const_expr.ixx, MAX_ARRAY_SIZE, BINARYOP_GT) ? 0 : limit->const_expr.ixx.i.low;
 	scratch_buffer_clear();
 	ArrayIndex index = 0;
-	if (limit_int == 0) limit_int = UINT64_MAX;
+	if (limit_int == 0) limit_int = MAX_ARRAY_SIZE;
+	if (!pattern_len)
+	{
+		for (ArrayIndex i = 0; i <= len; i++)
+		{
+			if (limit_int)
+			{
+				scratch_buffer_append(replace_str);
+				limit_int--;
+			}
+			if (i < len) scratch_buffer_append_char(inner_str[i]);
+		}
+		expr_rewrite_const_string_from_scratch(expr);
+		return true;
+	}
 	while (index < len)
 	{
 		const char *end = strstr(inner_str + index, pattern_str);
@@ -405,7 +420,7 @@ bool sema_expr_analyse_str_conv(SemaContext *context, Expr *expr, BuiltinFunctio
 		RETURN_SEMA_ERROR(inner, "You need a compile time constant string to take convert.");
 	}
 	const char *string = inner->const_expr.bytes.ptr;
-	ArraySize len = inner->const_expr.bytes.len;
+	ArrayIndex len = inner->const_expr.bytes.len;
 	// Empty string: no conversion
 	if (!len)
 	{
@@ -429,7 +444,7 @@ bool sema_expr_analyse_str_conv(SemaContext *context, Expr *expr, BuiltinFunctio
 	switch (func)
 	{
 		case BUILTIN_STR_LOWER:
-			for (ArraySize i = 0; i < len; i++)
+			for (ArrayIndex i = 0; i < len; i++)
 			{
 				char c = string[i];
 				new_string[i] = (char)(char_is_upper(c) ? (c | 0x20) : c);
@@ -437,17 +452,17 @@ bool sema_expr_analyse_str_conv(SemaContext *context, Expr *expr, BuiltinFunctio
 			break;
 		case BUILTIN_STR_SNAKECASE:
 		{
-			size_t index = 0;
-			for (ArraySize i = 0; i < len; i++)
+			ArrayIndex index = 0;
+			for (ArrayIndex i = 0; i < len; i++)
 			{
 				char c = string[i];
 				if (isupper(c))
 				{
-					if (i > 0 && ((islower(string[i - 1]) || isdigit(string[i - 1])) || (i < len - 1 && islower(string[i + 1]))))
+					if (i > 0 && string[i - 1] != '_' && ((islower(string[i - 1]) || isdigit(string[i - 1])) || (i < len - 1 && islower(string[i + 1]))))
 					{
 						new_string[index++] = '_';
 					}
-					new_string[index++] = tolower(c);
+					new_string[index++] = (char)tolower(c);
 					continue;
 				}
 				new_string[index++] = c;
@@ -458,28 +473,37 @@ bool sema_expr_analyse_str_conv(SemaContext *context, Expr *expr, BuiltinFunctio
 		case BUILTIN_STR_PASCALCASE:
 		{
 			bool capitalize = true;
-			size_t j = 0;
-			for (ArraySize i = 0; i < len; i++)
+			ArrayIndex j = 0;
+			for (ArrayIndex i = 0; i < len; i++)
 			{
 				char c = string[i];
-				if (!isalpha(c))
+				if (!isalnum(c))
 				{
 					capitalize = true;
 					continue;
 				}
+				if (isdigit(c))
+				{
+					new_string[j++] = c;
+					continue;
+				}
 				if (capitalize)
 				{
-					new_string[j++] = toupper(c);
+					new_string[j++] = (char)toupper(c);
 					capitalize = false;
 					continue;
 				}
-				new_string[j++] = tolower(c);
+				if (isupper(c) && isupper(string[i - 1]) && (i == len - 1 || !islower(string[i + 1])))
+				{
+					c = (char)tolower(c);
+				}
+				new_string[j++] = c;
 			}
 			len = j;
 			break;
 		}
 		case BUILTIN_STR_UPPER:
-			for (ArraySize i = 0; i < len; i++)
+			for (ArrayIndex i = 0; i < len; i++)
 			{
 				char c = string[i];
 				new_string[i] = (char)(char_is_lower(c) ? (c & ~0x20) : c);
@@ -514,9 +538,28 @@ static uint32_t utf8_to_codepoint(const char *data_ptr, int *inc)
 
 	while ((0xC0 & *(data++)) == 0x80) ++bytes;
 	data = data_ptr - 1;
+	unsigned char lead = (unsigned char)data[0];
 
-	switch (bytes) {
-		case 1: return (uint32_t)(data[0] & 0x7FU);
+	if (lead < 0x80)
+	{
+		*inc = 1;
+		return lead;
+	}
+	if (lead >= 0xF0)
+	{
+		if (lead >= 0xF8 || bytes != 4) return 0;
+		goto OK;
+	}
+	if (lead < 0xE0)
+	{
+		if (lead < 0xC0 || bytes != 2) return 0;
+		goto OK;
+	}
+	if (bytes != 3) return 0;
+OK:;
+
+	switch (bytes)
+	{
 		case 2:
 			result = ((data[0] & 0x1FU) << 6U) | (data[1] & 0x3FU);
 			break;
@@ -526,8 +569,11 @@ static uint32_t utf8_to_codepoint(const char *data_ptr, int *inc)
 		case 4:
 			result = ((data[0] & 0x07U) << 18U) | ((data[1] & 0x3FU) << 12U) | ((data[2] & 0x3FU) << 6U) | (data[3] & 0x3FU);
 			break;
-		default: return 0;   // U+10FFFF is the highest codepoint in UTF-8, consisting of a maximum of 4 bytes.
+		default:
+			return 0;   // U+10FFFF is the highest codepoint in UTF-8, consisting of a maximum of 4 bytes.
 	}
+	static const uint32_t min_value[5] = { 0, 0, 0x80, 0x800, 0x10000 };
+	if (result < min_value[bytes] || result > 0x10FFFF || (result >= 0xD800 && result <= 0xDFFF)) return 0;
 
 	*inc = bytes;
 	return result;
@@ -538,7 +584,7 @@ bool sema_expr_analyse_str_wide(SemaContext *context, Expr *expr, BuiltinFunctio
 	Expr **args = expr->call_expr.arguments;
 	Expr *inner = args[0];
 	bool zero_terminate = true;
-	unsigned arg_count = vec_size(args);
+	int arg_count = vec_size(args);
 	if (arg_count > 2)
 	{
 		RETURN_SEMA_ERROR(inner, "Too many arguments, expected 1 or 2 arguments.");
@@ -560,12 +606,12 @@ bool sema_expr_analyse_str_wide(SemaContext *context, Expr *expr, BuiltinFunctio
 	}
 
 	const char *string = inner->const_expr.bytes.ptr;
-	ArraySize original_len = inner->const_expr.bytes.len;
+	ArrayIndex original_len = inner->const_expr.bytes.len;
 
 	int bytes_per_unit = func == BUILTIN_WIDESTRING_16 ? 2 : 4;
 
 	Type *type = func == BUILTIN_WIDESTRING_16 ? type_ushort : type_uint;
-	ArraySize len = (original_len + 1) * bytes_per_unit;   // inflate to unit size +null-term
+	ArrayIndex len = (original_len + 1) * bytes_per_unit;   // inflate to unit size +null-term
 	ConstInitializer **elements = VECNEW(ConstInitializer*, len);
 
 	const char *data = string;
@@ -573,7 +619,7 @@ bool sema_expr_analyse_str_wide(SemaContext *context, Expr *expr, BuiltinFunctio
 	while (data < end)
 	{
 		char c = *(data++);
-		if ((0xC0 & c) != 0xC0)
+		if (!(c & 0x80))
 		{
 			// ASCII
 			Expr *value = expr_new_const_int(expr->loc, type, (c & 0x7F));
@@ -620,11 +666,10 @@ INLINE BinaryOp operator_from_builtin(BuiltinFunction fn)
 bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 {
 	expr->call_expr.is_builtin = true;
-	expr->call_expr.arguments = sema_expand_vasplat_exprs(context, expr->call_expr.arguments, NULL);
-
-	BuiltinFunction func = exprptr(expr->call_expr.function)->builtin_expr.builtin;
+	if (!sema_expand_vasplat_exprs(context, &expr->call_expr.arguments, NULL)) return false;
 	Expr **args = expr->call_expr.arguments;
-	unsigned arg_count = vec_size(args);
+	BuiltinFunction func = exprptr(expr->call_expr.function)->builtin_expr.builtin;
+	int arg_count = vec_size(args);
 	int expected_args = builtin_expected_args(func);
 	bool expect_vararg = false;
 	if (expected_args < 0)
@@ -644,7 +689,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 		RETURN_SEMA_ERROR(args[expected_args], "Too many arguments.");
 	}
 
-	for (unsigned i = 0; i < arg_count; i++)
+	for (int i = 0; i < arg_count; i++)
 	{
 		if (expr_is_named_param(args[i]))
 		{
@@ -701,7 +746,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 
 	// 2. We can now check all the arguments, since they in general work on the
 	//    exact type size, we don't do any forced promotion.
-	for (unsigned i = 0; i < arg_count; i++)
+	for (int i = 0; i < arg_count; i++)
 	{
 		if (!sema_analyse_expr_rvalue(context, args[i])) return false;
 		optional = optional || type_is_optional(args[i]->type);
@@ -808,6 +853,8 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 						     (BuiltinArg[]) {BA_POINTER, BA_POINTER, BA_SIZE, BA_BOOL, BA_SIZE, BA_SIZE},
 						     6)) return false;
 			if (!sema_check_builtin_args_const(context, &args[2], 4)) return false;
+			if (!sema_check_alignment_expression(context, args[4], true)) return false;
+			if (!sema_check_alignment_expression(context, args[5], true)) return false;
 			rtype = type_void;
 			break;
 		case BUILTIN_MEMCOPY:
@@ -817,6 +864,8 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 						     (BuiltinArg[]) {BA_POINTER, BA_POINTER, BA_SIZE, BA_BOOL, BA_SIZE, BA_SIZE},
 						     6)) return false;
 			if (!sema_check_builtin_args_const(context, &args[3], 3)) return false;
+			if (!sema_check_alignment_expression(context, args[4], true)) return false;
+			if (!sema_check_alignment_expression(context, args[5], true)) return false;
 			rtype = type_void;
 			break;
 		case BUILTIN_MEMSET:
@@ -824,6 +873,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_POINTER, BA_CHAR, BA_SIZE, BA_BOOL, BA_SIZE},
 						     5)) return false;
 			if (!sema_check_builtin_args_const(context, &args[3], 2)) return false;
+			if (!sema_check_alignment_expression(context, args[4], true)) return false;
 			rtype = type_void;
 			break;
 		case BUILTIN_MEMSET_INLINE:
@@ -831,6 +881,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_POINTER, BA_CHAR, BA_SIZE, BA_BOOL, BA_SIZE},
 						     5)) return false;
 			if (!sema_check_builtin_args_const(context, &args[2], 3)) return false;
+			if (!sema_check_alignment_expression(context, args[4], true)) return false;
 			rtype = type_void;
 			break;
 		case BUILTIN_BITREVERSE:
@@ -841,18 +892,24 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			ASSERT(arg_count == 1);
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_INTLIKE}, 1)) return false;
 			rtype = args[0]->type;
+			if (func == BUILTIN_BSWAP
+				&& (type_size(rtype) == 1
+					|| (type_flat_is_vector(rtype) && type_size(type_flatten(rtype)->array.base) == 1)))
+			{
+				expr_replace(expr, args[0]);
+			}
 			break;
 		case BUILTIN_MATRIX_TRANSPOSE:
 		{
 			ASSERT(arg_count == 3);
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_VEC, BA_INTEGER, BA_INTEGER}, 3)) return false;
 			if (!sema_check_builtin_args_const(context, &args[1], 2)) return false;
-			ArraySize vec_len = type_flatten(args[0]->type)->array.len;
+			ArrayIndex vec_len = type_flatten(args[0]->type)->array.len;
 			if (!cast_implicit(context, args[2], args[1]->type, false)) return false;
 			Int sum = int_mul(args[1]->const_expr.ixx, args[2]->const_expr.ixx);
 			if (!int_icomp(sum, vec_len, BINARYOP_EQ))
 			{
-				RETURN_SEMA_ERROR(args[1], "Expected row * col to equal %d.", vec_len);
+				RETURN_SEMA_ERROR(args[1], "Expected row * col to equal %lld.", (long long)vec_len);
 			}
 			rtype = args[0]->type;
 			break;
@@ -867,19 +924,19 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			{
 				RETURN_SEMA_ERROR(args[1], "Expected both matrices to be of the same type.");
 			}
-			ArraySize vec_len1 = flat1->array.len;
-			ArraySize vec_len2 = flat2->array.len;
+			ArrayIndex vec_len1 = flat1->array.len;
+			ArrayIndex vec_len2 = flat2->array.len;
 			Int128 sum = i128_mult(args[2]->const_expr.ixx.i, args[3]->const_expr.ixx.i);
 			args[2]->type = type_int;
 			args[3]->type = type_int;
-			if (sum.high != 0 || sum.low != vec_len1)
+			if (sum.high != 0 || (ArrayIndex)sum.low != vec_len1)
 			{
-				RETURN_SEMA_ERROR(args[3], "Expected outer row * inner to equal %d.", vec_len1);
+				RETURN_SEMA_ERROR(args[3], "Expected outer row * inner to equal %lld.", (long long)vec_len1);
 			}
 			sum = i128_mult(args[3]->const_expr.ixx.i, args[4]->const_expr.ixx.i);
-			if (sum.high != 0 || sum.low != vec_len2)
+			if (sum.high != 0 || (ArrayIndex)sum.low != vec_len2)
 			{
-				RETURN_SEMA_ERROR(args[4], "Expected inner * outer col to equal %d.", vec_len2);
+				RETURN_SEMA_ERROR(args[4], "Expected inner * outer col to equal %lld.", (long long)vec_len2);
 			}
 			rtype = type_get_vector(flat1->array.base, flat1->type_kind, i128_mult(args[2]->const_expr.ixx.i, args[4]->const_expr.ixx.i).low);
 			break;
@@ -979,7 +1036,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 		case BUILTIN_PREFETCH:
 			ASSERT(arg_count == 3);
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_POINTER, BA_INTEGER, BA_INTEGER}, 3)) return false;
-			for (unsigned i = 1; i < 3; i++)
+			for (int i = 1; i < 3; i++)
 			{
 				if (!sema_cast_const(args[i])) RETURN_SEMA_ERROR(args[i], "A constant value is required.");
 				if (!cast_implicit(context, args[i], type_int, false)) return false;
@@ -1050,7 +1107,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			Type *flat_pointer_vec = type_flatten(args[0]->type);
 			Type *flat_passthru_vec = type_flatten(args[2]->type);
 			Type *pointer_type = flat_pointer_vec->array.base;
-			ArraySize len = flat_pointer_vec->array.len;
+			ArrayIndex len = flat_pointer_vec->array.len;
 			if (pointer_type->pointer->canonical != flat_passthru_vec->array.base->canonical)
 			{
 				RETURN_SEMA_ERROR(args[2], "Expected the vector to have elements of type %s.", type_quoted_error_string(pointer_type->pointer));
@@ -1119,7 +1176,7 @@ bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr)
 			ASSERT(arg_count == 1);
 			if (!sema_check_builtin_args(context, args, (BuiltinArg[]) {BA_BOOLVEC }, 1)) return false;
 			Type *vec = type_flatten(args[0]->type);
-			ArraySize len = vec->array.len;
+			ArrayIndex len = vec->array.len;
 			if (len > 128)
 			{
 				RETURN_SEMA_ERROR(args[0], "Masks must be 128 or fewer bits to convert them to an integer.");

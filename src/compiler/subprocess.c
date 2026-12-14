@@ -5,6 +5,15 @@
 
 #if PLATFORM_POSIX
 #include <sys/wait.h>
+#include <signal.h>
+
+#if __has_include(<spawn.h>) && !defined(__ANDROID__)
+#define HAS_POSIX_SPAWN 1
+#include <spawn.h>
+extern char **environ;
+#else
+#define HAS_POSIX_SPAWN 0
+#endif
 
 pid_t cpid;
 #endif
@@ -14,7 +23,7 @@ pid_t cpid;
 #include <windows.h>
 #endif
 
-#if defined(__linux__)
+#if PLATFORM_POSIX
 void signal_to_subprocess(int sig)
 {
 	kill(cpid, sig);
@@ -26,9 +35,9 @@ int run_subprocess(const char *name, const char **args)
 #if PLATFORM_WINDOWS
 	// https://docs.microsoft.com/en-us/windows/win32/procthread/creating-a-child-process-with-redirected-input-and-output
 
-	STARTUPINFOA siStartInfo;
+	STARTUPINFOW siStartInfo;
 	ZeroMemory(&siStartInfo, sizeof(siStartInfo));
-	siStartInfo.cb = sizeof(STARTUPINFO);
+	siStartInfo.cb = sizeof(STARTUPINFOW);
 	// NOTE: theoretically setting NULL to std handles should not be a problem
 	// https://docs.microsoft.com/en-us/windows/console/getstdhandle?redirectedfrom=MSDN#attachdetach-behavior
 	// TODO: check for errors in GetStdHandle
@@ -41,40 +50,19 @@ int run_subprocess(const char *name, const char **args)
 	ZeroMemory(&piProcInfo, sizeof(PROCESS_INFORMATION));
 
 	scratch_buffer_clear();
-	scratch_buffer_printf("%s", name);
-	for (uint32_t i = 0; i < vec_size(args); i++)
+	bool name_needs_quoting = strpbrk(name, "\t\v ") != NULL;
+	if (name_needs_quoting) scratch_buffer_append_char('"');
+	scratch_buffer_append(name);
+	if (name_needs_quoting) scratch_buffer_append_char('"');
+	for (int i = 0; i < vec_size(args); i++)
 	{
 		scratch_buffer_append_char(' ');
-
-		bool need_quoting = strpbrk(args[i], "\t\v ") != NULL || args[i][0] == 0;
-		if (need_quoting) scratch_buffer_append_char('"');
-		for (int j = 0; '\0' != args[i][j]; j++)
-		{
-			switch (args[i][j])
-			{
-				default:
-					break;
-				case '\\':
-					if (args[i][j + 1] == '"')
-					{
-						scratch_buffer_append_char('\\');
-					}
-
-					break;
-				case '"':
-					scratch_buffer_append_char('\\');
-					break;
-			}
-
-			scratch_buffer_append_char(args[i][j]);
-		}
-
-		if (need_quoting) scratch_buffer_append_char('"');
+		scratch_buffer_append_cmd_argument(args[i]);
 	}
-
-	BOOL bSuccess = CreateProcessA(
+	LPWSTR command_line = win_utf8to16(scratch_buffer_to_string());
+	BOOL bSuccess = CreateProcessW(
 		NULL,
-		scratch_buffer_to_string(),
+		command_line,
 		NULL,
 		NULL,
 		TRUE,
@@ -83,6 +71,7 @@ int run_subprocess(const char *name, const char **args)
 		NULL,
 		&siStartInfo,
 		&piProcInfo);
+	free(command_line);
 
 	if (!bSuccess)
 	{
@@ -92,14 +81,11 @@ int run_subprocess(const char *name, const char **args)
 
 	CloseHandle(piProcInfo.hThread);
 
-	DWORD result = WaitForSingleObject(
-			piProcInfo.hProcess, // HANDLE hHandle,
-			INFINITE // DWORD  dwMilliseconds
-	);
-
+	DWORD result = WaitForSingleObject(piProcInfo.hProcess, INFINITE);
 	if (result == WAIT_FAILED)
 	{
 		eprintf("Could not wait on child process: %lu", GetLastError());
+		CloseHandle(piProcInfo.hProcess);
 		return -1;
 	}
 
@@ -107,12 +93,29 @@ int run_subprocess(const char *name, const char **args)
 	if (!GetExitCodeProcess(piProcInfo.hProcess, &exit_status))
 	{
 		eprintf("Could not get process exit code: %lu", GetLastError());
+		CloseHandle(piProcInfo.hProcess);
 		return -1;
 	}
 
 	CloseHandle(piProcInfo.hProcess);
 
 	return exit_status;
+#else
+	const char **args_null = NULL;
+	vec_add(args_null, name);
+	for (int i = 0; i < vec_size(args); ++i)
+	{
+		vec_add(args_null, args[i]);
+	}
+	vec_add(args_null, NULL);
+
+#if HAS_POSIX_SPAWN
+	int spawn_status = posix_spawnp(&cpid, name, NULL, NULL, (char *const *)args_null, environ);
+	if (spawn_status != 0)
+	{
+		eprintf("Could not spawn child process %s: %s\n", name, strerror(spawn_status));
+		return -1;
+	}
 #else
 	cpid = fork();
 	if (cpid < 0)
@@ -123,13 +126,6 @@ int run_subprocess(const char *name, const char **args)
 
 	if (cpid == 0)
 	{
-		const char **args_null = NULL;
-		vec_add(args_null, name);
-		for (uint32_t i = 0; i < vec_size(args); ++i)
-		{
-			vec_add(args_null, args[i]);
-		}
-		vec_add(args_null, NULL);
 		if (execvp(name, (char *const *)args_null) < 0)
 		{
 			eprintf("Could not exec child process %s: %s\n", name, strerror(errno));
@@ -137,10 +133,9 @@ int run_subprocess(const char *name, const char **args)
 		}
 		exit(0);
 	}
-
-#if defined(__linux__)
-	signal(SIGINT, signal_to_subprocess);
 #endif
+
+	void (*old_sigint)(int) = signal(SIGINT, signal_to_subprocess);
 	for (;;)
 	{
 		int wstatus = 0;
@@ -149,20 +144,27 @@ int run_subprocess(const char *name, const char **args)
 			if (errno != EINTR)
 			{
 				eprintf("Could not wait on %s (pid %d): %s\n", name, cpid, strerror(errno));
-				return -1;
+				goto cleanup;
 			}
 			continue;
 		}
 
-		if (WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
+		if (WIFEXITED(wstatus))
+		{
+			int exit_status = WEXITSTATUS(wstatus);
+			signal(SIGINT, old_sigint);
+			return exit_status;
+		}
 
 		if (WIFSIGNALED(wstatus))
 		{
 			eprintf("Program interrupted by signal %d.\n", WTERMSIG(wstatus));
-			return -1;
+			goto cleanup;
 		}
 	}
 
-	return cpid;
+cleanup:
+	signal(SIGINT, old_sigint);
+	return -1;
 #endif
 }

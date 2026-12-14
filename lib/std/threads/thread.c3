@@ -2,6 +2,9 @@ module std::thread;
 import std::thread::os;
 import std::time;
 
+<* Enable the old, deprecated, thread pool *>
+$featdef OLD_THREADPOOL;
+
 bitstruct MutexType : int
 {
 	bool timed;
@@ -19,7 +22,8 @@ alias OnceFn = fn void();
 
 alias ThreadFn = fn int(void* arg);
 
-faultdef
+excuse
+{
 	INIT_FAILED,
 	INVALID_THREAD_SETTINGS,
 	LOCK_TIMEOUT,
@@ -29,8 +33,8 @@ faultdef
 	INTERRUPTED,
 	CHANNEL_BLOCKED,
 	CHANNEL_EMPTY,
-	CHANNEL_CLOSED;
-
+	CHANNEL_CLOSED
+}
 enum ThreadPriority
 {
 	DEFAULT,

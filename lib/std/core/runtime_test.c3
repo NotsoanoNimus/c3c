@@ -55,9 +55,9 @@ fn TestUnit[] test_collection_create(Allocator allocator)
 	TestFn[] fns = $$TEST_FNS;
 	String[] names = $$TEST_NAMES;
 	TestUnit[] tests = alloc::alloc_array(allocator, TestUnit, names.len);
-	foreach (i, test : fns)
+	foreach (i, test_fn : fns)
 	{
-		tests[i] = { names[i], fns[i] };
+		tests[i] = { names[i], test_fn };
 	}
 	return tests;
 }
@@ -90,20 +90,34 @@ fn bool terminal_has_ansi_codes() @private => @pool()
 	$endif
 }
 
-fn void sig_bus_error(CInt i, void*, void* context) @local @if(env::POSIX)
+fn void sig_bus_error(CInt i, void*, void* context) @local @feat(POSIX)
 {
 	panic_test("Bus error", "Unknown", "Unknown", 1, posix::stack_instruction(context));
 }
 
-fn void sig_segmentation_fault(CInt i, void*, void* context) @local @if(env::POSIX)
+fn void sig_segmentation_fault(CInt i, void*, void* context) @local @feat(POSIX)
 {
 	panic_test("Segmentation fault", "Unknown", "Unknown", 1, posix::stack_instruction(context));
 }
 
-fn void test_panic(String message, String file, String function, int line) @local
+fn void test_panic(String summary, String file, String function, int line, String fmt, any[] args) @local
 {
-	panic_test(message, file, function, line);
+	if (fmt.len)
+	{
+		@stack_mem(512; Allocator smem)
+		{
+			DString s;
+			s.init(smem);
+			s.appendf(fmt, ...args);
+			panic_test(s.str_view(), file, function, line);
+		};
+	}
+	else
+	{
+		panic_test(summary, file, function, line);
+	}
 }
+
 fn void panic_test(String message, String file, String function, int line, void* extra_trace = null) @local
 {
 	if (test_context.is_in_panic) return;
@@ -317,7 +331,7 @@ $endif
 			io::printf("%s ", name.str_view());
 		}
 		(void)io::stdout().flush();
-		TrackingAllocator mem;
+		TrackingAllocator* mem = alloc::new(context.stored.allocator, TrackingAllocator);
 
 		mem.init(context.stored.allocator);
 		Clock start_time = clock::now();
@@ -327,7 +341,7 @@ $endif
 			if (!thread::current().equals(main)) thread::exit(-1);
 			mute_output();
 			mem.clear();
-			if (context.check_leaks) allocators::thread_allocator = &mem;
+			if (context.check_leaks) allocators::thread_allocator = mem;
 			@pool()
 			{
 				unit.func();
@@ -358,8 +372,9 @@ $endif
 			}
 		}
 		mem.free();
+		alloc::free(context.stored.allocator, mem);
 	}
-	io::printfn("\n%d test%s run.\n", test_count-tests_skipped, test_count != 1 ? "s" : "");
+	io::printfn("\n%d test%s run.\n", test_count - tests_skipped, test_count != 1 ? "s" : "");
 
 	int n_failed = test_count - tests_passed - tests_skipped;
 	io::printf("Test Result: %s%s%s: ",

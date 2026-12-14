@@ -75,13 +75,54 @@
           "type": {
             "type": "string",
             "description": "Executable or library type for the target.",
-            "enum": ["executable", "static-lib", "dynamic-lib"]
+            "enum": ["executable", "static-lib", "dynamic-lib", "benchmark", "test", "object-files", "prepare", "source-lib"]
+          },
+          "name": {
+            "type": "string",
+            "description": "Override the output name for this target."
+          },
+          "extension": {
+            "type": "string",
+            "description": "Override the default file extension for the build output. Must start with '.'.",
+            "pattern": "^\\..*"
+          },
+          "compress": {
+            "type": "boolean",
+            "description": "Pack a 'source-lib' target into a single compressed .c3l file, otherwise output an uncompressed directory (default: true)."
+          },
+          "template": {
+            "type": "string",
+            "description": "Reference a template configuration from a library dependency, format: 'library/template'.",
+            "pattern": "^[a-z][a-z0-9_]{0,126}/[a-z][a-z0-9_]{0,126}$"
           },
           "dependencies": {
             "type": "array",
             "description": "Additional libraries for this target.",
             "items": {
               "type": "string"
+            }
+          },
+          "depends-on": {
+            "type": "array",
+            "description": "Targets that are built before this target, in the order listed. Targets they depend on are built first, and each target is only built once.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "env": {
+            "type": "array",
+            "description": "Additional environment variables for the 'exec' scripts of this target, as 'NAME=value'.",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*="
+            }
+          },
+          "env-override": {
+            "type": "array",
+            "description": "Environment variables for the 'exec' scripts of this target, as 'NAME=value', replacing the global 'env'.",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*="
             }
           },
           "sources": {
@@ -97,6 +138,70 @@
             "items": {
               "type": "string"
             }
+          },
+          "features": {
+            "type": "array",
+            "description": "Feature flags enabled for this target.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "opt": {
+            "type": "string",
+            "description": "Optimization setting.",
+            "enum": ["O0", "O1", "O2", "O3", "O4", "O5", "Os", "Oz"]
+          },
+          "cpu": {
+            "type": "string",
+            "description": "CPU name, used for optimizations in the LLVM backend."
+          },
+          "cpu-flags": {
+            "type": "string",
+            "description": "Additional CPU flags to add or remove with the format '+avx,-sse'."
+          },
+          "target": {
+            "type": "string",
+            "description": "Compile for a particular architecture + OS target."
+          },
+          "linker": {
+            "type": "string",
+            "description": "Use 'builtin' for the builtin linker, 'cc' for the system linker or a path to a custom compiler."
+          },
+          "riscv-cpu": {
+            "type": "string",
+            "description": "Set general level of RISC-V CPU.",
+            "enum": ["rvi", "rvimac", "rvimafc", "rvgc", "rvgcv"]
+          },
+          "riscv-abi": {
+            "type": "string",
+            "description": "RISC-V ABI.",
+            "enum": ["int-only", "float", "double"]
+          },
+          "memory-env": {
+            "type": "string",
+            "description": "Memory environment.",
+            "enum": ["normal", "small", "tiny", "none"]
+          },
+          "reloc": {
+            "type": "string",
+            "description": "Relocation model.",
+            "enum": ["none", "pic", "PIC", "pie", "PIE"]
+          },
+          "use-stdlib": {
+            "type": "boolean",
+            "description": "Include the standard library."
+          },
+          "static-analysis": {
+            "type": "boolean",
+            "description": "Run static analysis, such as null pointer tracking."
+          },
+          "link-libc": {
+            "type": "boolean",
+            "description": "Link libc other default libraries."
+          },
+          "no-entry": {
+            "type": "boolean",
+            "description": "Do not generate or require a main function."
           }
         },
         "required": ["type"]
@@ -105,18 +210,35 @@
     "cc": {
       "type": "string",
       "description": "C compiler to use for compiling C sources (if C sources are compiled together with C3 files).",
-      "default": "cc"
     },
     "cpu": {
       "type": "string",
       "description": "CPU name, used for optimizations in the LLVM backend.",
       "default": "generic"
     },
+    "cpu-flags": {
+      "type": "string",
+      "description": "Additional CPU flags to add or remove with the format '+avx,-sse'."
+    },
+    "riscv-cpu": {
+      "type": "string",
+      "description": "Set general level of RISC-V CPU.",
+      "enum": ["rvi", "rvimac", "rvimafc", "rvgc", "rvgcv"]
+    },
+    "riscv-abi": {
+      "type": "string",
+      "description": "RISC-V ABI.",
+      "enum": ["int-only", "float", "double"]
+    },
     "debug-info": {
       "type": "string",
       "description": "Debug information level.",
       "enum": ["none", "full", "line-tables"],
       "default": "full"
+    },
+    "fetch-url": {
+      "type": "string",
+      "description": "Registry that 'dependencies' written as <namespace>/<name>[@<version>] are fetched from, --fetch-url overrides it. A dependency can name its own registry with <url>:<namespace>/<name>[@<version>]."
     },
     "fp-math": {
       "type": "string",
@@ -159,6 +281,11 @@
       "enum": ["none", "pic", "PIC", "pie", "PIE"],
       "default": "none"
     },
+    "infinite-loop-detect": {
+      "type": "boolean",
+      "description": "Panic on empty infinite loops in safe mode.",
+      "default": false
+    },
     "trap-on-wrap": {
       "type": "boolean",
       "description": "Trap on signed and unsigned integer wrapping for testing.",
@@ -184,6 +311,11 @@
       "description": "Strip unused code and globals from the output.",
       "default": true
     },
+    "static-analysis": {
+      "type": "boolean",
+      "description": "Run static analysis, such as null pointer tracking.",
+      "default": true
+    },
     "symtab": {
       "type": "integer",
       "description": "The size of the symtab, which limits the amount of symbols that can be used.",
@@ -193,6 +325,19 @@
       "type": "string",
       "description": "Use the system linker.",
       "default": "cc"
+    },
+    "no-entry": {
+      "type": "boolean",
+      "description": "Do not generate or require a main function.",
+      "default": false
+    },
+    "env": {
+      "type": "array",
+      "description": "Environment variables for the 'exec' scripts of all targets, as 'NAME=value'.",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*="
+      }
     },
     "use-stdlib": {
       "type": "boolean",
@@ -232,7 +377,7 @@
     },
     "features": {
       "type": "array",
-      "description": "List of upper-case constants that can be tested for in the source code using $feature(NAME_OF_FEATURE).",
+      "description": "List of upper-case constants that can be tested for in the source code using $feat(NAME_OF_FEATURE).",
       "items": {
         "type": "string"
       }

@@ -4,7 +4,7 @@ import std::math;
 const char[16] XDIGITS_H = "0123456789ABCDEF";
 const char[16] XDIGITS_L = "0123456789abcdef";
 
-faultdef BAD_FORMAT;
+excuse BAD_FORMAT;
 
 fn sz? print_hex_chars(Formatter* f, char[] out, bool uppercase) @inline
 {
@@ -92,9 +92,6 @@ fn uint128? int_from_any(any arg, bool *is_neg) @private
 
 fn FloatType? float_from_any(any arg) @private
 {
-	$if env::F128_SUPPORT:
-		if (arg.type == float128) return (FloatType)*((float128*)arg.ptr);
-	$endif
 	if (arg.type.kind == TYPEDEF || arg.type.kind == CONSTDEF)
 	{
 		return float_from_any(arg.as_inner());
@@ -127,6 +124,10 @@ fn FloatType? float_from_any(any arg) @private
 			return (FloatType)*(float*)arg;
 		case double:
 			return (FloatType)*(double*)arg;
+		case bfloat:
+			return (FloatType)*(bfloat*)arg;
+		case float16:
+			return (FloatType)*(float16*)arg;
 		default:
 			return BAD_FORMAT~;
 	}
@@ -136,8 +137,8 @@ fn FloatType? float_from_any(any arg) @private
 <*
  Read a simple integer value, typically for formatting.
 
- @param [inout] len_ptr : "the length remaining."
- @param [in] buf : "the buf to read from."
+ @param [&inout] len_ptr : "the length remaining."
+ @param [&in] buf : "the buf to read from."
  @param maxlen : "the maximum len that can be read."
  @return "The result of the atoi."
 *>
@@ -424,7 +425,7 @@ fn sz? formatter_floatformat(Formatter* self, FloatFormatting formatting, double
 		}
 		if (z > d + 1) z = d + 1;
 	}
-	for (; z>a && !z[-1]; z--);
+	for (; z > a && !z[-1]; z--);
 
 	if (formatting == ADAPTIVE)
 	{
@@ -696,8 +697,8 @@ fn sz? formatter_ntoa_format(Formatter* f, String buf, sz len, bool negative, ui
 			if (len >= buf.len) return INTERNAL_BUFFER_EXCEEDED~;
 			buf[len++] = ' ';
 	}
-	if (len) formatter_out_reverse(f, buf[:len])!;
-	return len;
+	if (!len) return 0;
+	return formatter_out_reverse(f, buf[:len])!;
 }
 
 

@@ -191,6 +191,8 @@ const char *token_type_to_string(TokenType type)
 			return "asm";
 		case TOKEN_ASSERT:
 			return "assert";
+		case TOKEN_ATTRMACRO:
+			return "attrmacro";
 		case TOKEN_ATTRDEF:
 			return "attrdef";
 		case TOKEN_BITSTRUCT:
@@ -205,6 +207,8 @@ const char *token_type_to_string(TokenType type)
 			return "const";
 		case TOKEN_CONSTDEF:
 			return "constdef";
+		case TOKEN_CONSTSET:
+			return "constset";
 		case TOKEN_CONTINUE:
 			return "continue";
 		case TOKEN_DEFAULT:
@@ -285,8 +289,6 @@ const char *token_type_to_string(TokenType type)
 			return "untypedlist";
 		case TOKEN_BOOL:
 			return "bool";
-		case TOKEN_FLOAT128:
-			return "float128";
 		case TOKEN_DOUBLE:
 			return "double";
 		case TOKEN_FLOAT:
@@ -355,6 +357,10 @@ const char *token_type_to_string(TokenType type)
 			return "$exec";
 		case TOKEN_CT_EXPAND:
 			return "$expand";
+		case TOKEN_CT_FEAT:
+			return "$feat";
+		case TOKEN_CT_FEATDEF:
+			return "$featdef";
 		case TOKEN_CT_FEATURE:
 			return "$feature";
 		case TOKEN_CT_FOR:

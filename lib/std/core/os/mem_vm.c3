@@ -15,7 +15,7 @@ struct VirtualMemory
 	VirtualMemoryAccess default_access;
 }
 
-faultdef RANGE_OVERFLOW, UNKNOWN_ERROR, ACCESS_DENIED, UNMAPPED_ACCESS, UNALIGNED_ADDRESS, RELEASE_FAILED, UPDATE_FAILED, INVALID_ARGS;
+excuse { RANGE_OVERFLOW, UNKNOWN_ERROR, ACCESS_DENIED, UNMAPPED_ACCESS, UNALIGNED_ADDRESS, RELEASE_FAILED, UPDATE_FAILED, INVALID_ARGS }
 
 enum VirtualMemoryAccess
 {
@@ -232,7 +232,7 @@ fn void? decommit(void* ptr, sz len, bool block = true)
  @return? mem::OUT_OF_MEMORY, RANGE_OVERFLOW, UNKNOWN_ERROR, ACCESS_DENIED, INVALID_ARGS, io::NO_PERMISSION, io::FILE_NOT_VALID, io::WOULD_BLOCK, io::FILE_NOT_FOUND
  @return "Pointer to the mapped region"
 *>
-fn void*? mmap_file(Fd fd, sz size, sz offset = 0, VirtualMemoryAccess access = READ, bool shared = false) @if (env::POSIX)
+fn void*? mmap_file(Fd fd, sz size, sz offset = 0, VirtualMemoryAccess access = READ, bool shared = false) @feat(POSIX)
 {
 	CInt flags = shared ? posix::MAP_SHARED : posix::MAP_PRIVATE;
 	void* ptr = posix::mmap(null, (usz)aligned_alloc_size(size), access.to_posix(), flags, fd, offset);
@@ -263,7 +263,7 @@ fn void*? mmap_file(Fd fd, sz size, sz offset = 0, VirtualMemoryAccess access = 
  @return? mem::OUT_OF_MEMORY, UNKNOWN_ERROR, INVALID_ARGS, io::NO_PERMISSION, io::FILE_NOT_VALID
  @return "Pointer to the mapped region"
 *>
-fn void*? mmap_file(Fd fd, sz size, sz offset = 0, VirtualMemoryAccess access = READ, bool shared = false) @if (env::WIN32)
+fn void*? mmap_file(Fd fd, sz size, sz offset = 0, VirtualMemoryAccess access = READ, bool shared = false) @feat(WIN32)
 {
 	Win32_HANDLE h_file = (Win32_HANDLE)win32::_get_osfhandle(fd);
 	if (h_file == (void*)uptr::max) return io::FILE_NOT_VALID~;
@@ -346,6 +346,7 @@ fn VirtualMemory? virtual_alloc(sz size, VirtualMemoryAccess access = PROTECTED)
  @require offset < self.size : "Offset out of range"
  @require offset + len <= self.size : "Length out of range"
  @return? UPDATE_FAILED, ACCESS_DENIED, UNALIGNED_ADDRESS, RANGE_OVERFLOW, UNKNOWN_ERROR
+ @return? mem::OUT_OF_MEMORY, UNMAPPED_ACCESS, INVALID_ARGS
 *>
 macro void? VirtualMemory.commit(self, sz offset, sz len)
 {
@@ -362,6 +363,7 @@ macro void? VirtualMemory.commit(self, sz offset, sz len)
  @require offset < self.size : "Offset out of range"
  @require offset + len <= self.size : "Length out of range"
  @return? UPDATE_FAILED, ACCESS_DENIED, UNALIGNED_ADDRESS, RANGE_OVERFLOW, UNKNOWN_ERROR
+ @return? UNMAPPED_ACCESS, INVALID_ARGS
 *>
 macro void? VirtualMemory.protect(self, sz offset, sz len, VirtualMemoryAccess access)
 {
@@ -377,7 +379,7 @@ macro void? VirtualMemory.protect(self, sz offset, sz len, VirtualMemoryAccess a
  @require mem::ptr_is_page_aligned(self.ptr + offset + len) : "The length must be page aligned"
  @require offset < self.size : "Offset out of range"
  @require offset + len <= self.size : "Length out of range"
- @return? UPDATE_FAILED
+ @return? UPDATE_FAILED, ACCESS_DENIED, UNALIGNED_ADDRESS, RANGE_OVERFLOW, UNMAPPED_ACCESS, INVALID_ARGS
 *>
 fn void? VirtualMemory.decommit(self, sz offset, sz len, bool block = true)
 {
@@ -394,7 +396,7 @@ fn void? VirtualMemory.destroy(&self)
 	return release(self.ptr, self.size);
 }
 
-fn CInt VirtualMemoryAccess.to_posix(self) @if(env::POSIX)
+fn CInt VirtualMemoryAccess.to_posix(self) @feat(POSIX)
 {
 	switch (self)
 	{
@@ -409,7 +411,7 @@ fn CInt VirtualMemoryAccess.to_posix(self) @if(env::POSIX)
 	}
 }
 
-fn Win32_Protect VirtualMemoryAccess.to_win32(self) @if(env::WIN32)
+fn Win32_Protect VirtualMemoryAccess.to_win32(self) @feat(WIN32)
 {
 	switch (self)
 	{

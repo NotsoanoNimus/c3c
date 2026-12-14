@@ -6,14 +6,14 @@
 #include "compiler_tests/benchmark.h"
 #include "c3_llvm.h"
 #include <llvm-c/Comdat.h>
+#include <llvm-c/IRReader.h>
 #include <llvm-c/Linker.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 const char *varargslots_name = "varargslots";
-const char *temp_name = "$$temp";
 
 static void llvm_emit_constructors_and_destructors(GenContext *c);
-static void llvm_codegen_setup();
-static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context);
+static void llvm_codegen_setup(void);
+static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context, int code_split_part, int code_split_total_count);
 
 const char* llvm_version = LLVM_VERSION_STRING;
 const char* llvm_target = LLVM_DEFAULT_TARGET_TRIPLE;
@@ -26,7 +26,10 @@ static void diagnostics_handler(LLVMDiagnosticInfoRef ref, void *context)
 	switch (severity)
 	{
 		case LLVMDSError:
-			error_exit("LLVM error generating code for %s: %s", ((GenContext *)context)->code_module->name->module, message);
+			eprintf("LLVM error generating code for %s: %s\n", ((GenContext *)context)->code_module->name->module, message);
+			((GenContext *)context)->failed = true;
+			severity_name = "error";
+			break;
 		case LLVMDSWarning:
 			severity_name = "warning";
 			break;
@@ -48,15 +51,11 @@ static void diagnostics_handler(LLVMDiagnosticInfoRef ref, void *context)
 	LLVMDisposeMessage(message);
 }
 
-bool module_should_weaken(Module *module)
+static void gencontext_init(GenContext *context, Module *module, LLVMContextRef shared_context, int code_split_part, int code_split_total_count)
 {
-	Module *top = module->top_module;
-	return top && (top->name->module == kw_std || top->name->module == kw_libc);
-}
-
-static void gencontext_init(GenContext *context, Module *module, LLVMContextRef shared_context)
-{
+#ifndef __EMSCRIPTEN__
 	ASSERT(LLVMIsMultithreaded());
+#endif
 	memset(context, 0, sizeof(GenContext));
 
 	if (shared_context)
@@ -68,11 +67,12 @@ static void gencontext_init(GenContext *context, Module *module, LLVMContextRef 
 	{
 		context->context = LLVMContextCreate();
 	}
-	if (debug_log)
-	{
-		LLVMContextSetDiagnosticHandler(context->context, &diagnostics_handler, context);
-	}
-	if (!compiler.build.emit_llvm && !compiler.build.test_output && !compiler.build.benchmark_output ) LLVMContextSetDiscardValueNames(context->context, true);
+
+	if (debug_log) LLVMContextSetDiagnosticHandler(context->context, &diagnostics_handler, context);
+	if (!compiler.build.emit_llvm && !compiler.build.test_output) LLVMContextSetDiscardValueNames(context->context, true);
+
+	context->code_split_part = code_split_part;
+	context->code_split_total_count = code_split_total_count;
 	context->code_module = module;
 }
 
@@ -86,6 +86,19 @@ static void gencontext_destroy(GenContext *context)
 	free(context);
 }
 
+
+static inline bool llvm_decl_part_matches(GenContext *c, Decl *decl)
+{
+	if (c->code_split_total_count < 2) return true;
+	if (decl->decl_kind == DECL_FUNC) return decl->func_decl.backend_part == (uint32_t)c->code_split_part;
+	return c->code_split_part == 0;
+}
+
+static bool llvm_decl_is_same_emitted_module_part(GenContext *c, Decl *decl)
+{
+	return decl->unit->module == c->code_module && llvm_decl_part_matches(c, decl);
+}
+
 LLVMBuilderRef llvm_create_builder(GenContext *c)
 {
 	LLVMBuilderRef builder = LLVMCreateBuilderInContext(c->context);
@@ -96,7 +109,7 @@ LLVMBuilderRef llvm_create_builder(GenContext *c)
 LLVMValueRef llvm_emit_is_no_opt(GenContext *c, LLVMValueRef error_value)
 {
 	LLVMValueRef compare = LLVMBuildICmp(c->builder, LLVMIntEQ, error_value, llvm_get_zero(c, type_fault), "not_err");
-	return llvm_emit_expect_raw(c, compare);
+	return compiler.build.optlevel == OPTIMIZATION_NONE ? compare : llvm_emit_expect_raw(c, compare);
 }
 
 LLVMValueRef llvm_emit_memclear_size_align(GenContext *c, LLVMValueRef ptr, int64_t size, AlignSize align)
@@ -107,7 +120,7 @@ LLVMValueRef llvm_emit_memclear_size_align(GenContext *c, LLVMValueRef ptr, int6
 INLINE void llvm_emit_xtor(GenContext *c, LLVMValueRef *list, const char *name)
 {
 	if (!list) return;
-	unsigned len = vec_size(list);
+	int len = vec_size(list);
 	LLVMTypeRef type = LLVMTypeOf(list[0]);
 	LLVMValueRef array = LLVMConstArray(type, list, len);
 	LLVMValueRef global = LLVMAddGlobal(c->module, LLVMTypeOf(array), name);
@@ -115,20 +128,11 @@ INLINE void llvm_emit_xtor(GenContext *c, LLVMValueRef *list, const char *name)
 	LLVMSetInitializer(global, array);
 }
 
-LLVMValueRef llvm_get_selector(GenContext *c, const char *name)
+LLVMValueRef llvm_get_selector_hash(GenContext *c, const char *name)
 {
-	scratch_buffer_clear();
-	scratch_buffer_printf("$sel.%s", name);
-	const char *sel_name = scratch_buffer_to_string();
-	LLVMValueRef selector_old = LLVMGetNamedGlobal(c->module, sel_name);
-	if (selector_old) return selector_old;
-	size_t name_len = strlen(name);
-	LLVMTypeRef char_array_type = LLVMArrayType(c->byte_type, name_len + 1);
-	LLVMValueRef selector = llvm_add_global_raw(c, sel_name, char_array_type, 0);
-	LLVMSetGlobalConstant(selector, 1);
-	LLVMSetInitializer(selector, llvm_get_zstring(c, name, name_len));
-	llvm_set_selector_linkage(c, selector);
-	return selector;
+	uint64_t words[2];
+	stable_identifier_hash(name, words);
+	return LLVMConstIntOfArbitraryPrecision(c->selector_type, 2, words);
 }
 
 
@@ -151,7 +155,7 @@ static LLVMValueRef llvm_emit_macho_xtor_use(GenContext *c, LLVMValueRef global,
 
 static LLVMValueRef llvm_emit_macho_xtor(GenContext *c, LLVMValueRef *list, const char *name, const char *retain_name)
 {
-	unsigned len = vec_size(list);
+	int len = vec_size(list);
 	if (!len) return NULL;
 	scratch_buffer_clear();
 	scratch_buffer_append(".list$");
@@ -170,8 +174,23 @@ static LLVMValueRef llvm_emit_macho_xtor(GenContext *c, LLVMValueRef *list, cons
 	return llvm_emit_macho_xtor_use(c, global, retain_name);
 }
 
+static void llvm_emit_used_list(GenContext *c, LLVMValueRef *values, const char *name)
+{
+	int count = vec_size(values);
+	if (!count) return;
+	LLVMValueRef array = LLVMConstArray(c->ptr_type, values, count);
+	LLVMValueRef global_used = LLVMAddGlobal(c->module, LLVMTypeOf(array), name);
+	LLVMSetLinkage(global_used, LLVMAppendingLinkage);
+	LLVMSetSection(global_used, "llvm.metadata");
+	LLVMSetInitializer(global_used, array);
+	LLVMSetNoSanitizeAddress(global_used);
+}
+
 void llvm_emit_constructors_and_destructors(GenContext *c)
 {
+	llvm_emit_used_list(c, c->no_strip, "llvm.used");
+	llvm_emit_used_list(c, c->compiler_used, "llvm.compiler.used");
+
 	if (compiler.platform.object_format == OBJ_FORMAT_MACHO)
 	{
 
@@ -190,7 +209,14 @@ void llvm_emit_constructors_and_destructors(GenContext *c)
 			goto EMIT_CTORS;
 		}
 		LLVMValueRef runtime_end = LLVMGetNamedFunction(c->module, "__c3_runtime_finalize");
-		if (!runtime_end || !LLVMGetFirstBasicBlock(runtime_end)) error_exit("Failed to find __c3_runtime_finalize in the same module as __c3_runtime_startup.");
+		if (!runtime_end && c->code_split_total_count > 1)
+		{
+			runtime_end = LLVMAddFunction(c->module, "__c3_runtime_finalize", c->xtor_func_type);
+		}
+		if (!runtime_end || (!LLVMGetFirstBasicBlock(runtime_end) && c->code_split_total_count < 2))
+		{
+			error_exit("Failed to find __c3_runtime_finalize in the same module as __c3_runtime_startup.");
+		}
 		LLVMValueRef vals[3] = { llvm_const_int(c, type_int, 65535), runtime_end, llvm_get_zero(c, type_voidptr) };
 		LLVMValueRef entry = LLVMConstNamedStruct(c->xtor_entry_type, vals, 3);
 		LLVMValueRef array = LLVMConstArray(c->xtor_entry_type, &entry, 1);
@@ -219,18 +245,30 @@ EMIT_CTORS:
  * In this case we want this: { i32 0, i32 2, [8 x i32] zeroinitializer }
  * If it's just a single element we don't use [1 x i32] but just i32 0. If it's
  * an array then this is modifying the original type.
+ *
+ * @return true if we modified the original type
  */
-static LLVMValueRef llvm_emit_const_array_padding(LLVMTypeRef element_type, IndexDiff diff, bool *modified)
+static bool llvm_emit_const_array_padding(LLVMValueRef** components_ref, LLVMTypeRef element_type, bool is_vec, IndexDiff diff)
 {
-	if (diff == 1) return llvm_get_zero_raw(element_type);
-	*modified = true;
-	return llvm_get_zero_raw(LLVMArrayType(element_type, (unsigned)diff));
+	if (diff < 1) return false;
+	if (is_vec || diff == 1)
+	{
+		for (int i = 0; i < diff; i++)
+		{
+			vec_add(*components_ref, llvm_get_zero_raw(element_type));
+		}
+		return false;
+	}
+	vec_add(*components_ref, llvm_get_zero_raw(LLVMArrayType(element_type, (unsigned)diff)));
+	return true;
 }
+
 
 LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_init, bool in_aggregate)
 {
 	ASSERT(const_init->type == type_flatten(const_init->type));
-	Type *type = in_aggregate && const_init->type->type_kind == TYPE_VECTOR ? type_array_from_vector(const_init->type) : const_init->type;
+
+	Type *type = in_aggregate ? type_lowering_abi(const_init->type) : const_init->type;
 	switch (const_init->kind)
 	{
 		case CONST_INIT_ZERO:
@@ -241,11 +279,11 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 		{
 			ASSERT(type->type_kind != TYPE_SLICE);
 			bool was_modified = false;
-			Type *element_type = type->array.base;
+			Type *element_type = lowered_array_element_type(type);
 			LLVMTypeRef element_type_llvm = llvm_get_type(c, element_type);
 			ConstInitializer **elements = const_init->init_array_full;
 			ASSERT(type_is_arraylike(type));
-			ArraySize size = type->array.len;
+			ArrayIndex size = type->array.len;
 			ASSERT(size > 0);
 			LLVMValueRef *parts = VECNEW(LLVMValueRef, size);
 			for (ArrayIndex i = 0; i < (ArrayIndex)size; i++)
@@ -269,14 +307,14 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 		{
 			ASSERT(type->type_kind != TYPE_SLICE);
 			bool was_modified = false;
-			Type *element_type = type->array.base;
+			Type *element_type = lowered_array_element_type(type);
 			LLVMTypeRef element_type_llvm = llvm_get_type(c, element_type);
 			AlignSize expected_align = llvm_abi_alignment(c, element_type_llvm);
 			ConstInitializer **elements = const_init->init_array.elements;
 			ASSERT(vec_size(elements) > 0 && "Array should always have gotten at least one element.");
 			if (vec_size(elements) > 0 && type->type_kind == TYPE_FLEXIBLE_ARRAY) was_modified = true;
 			ArrayIndex current_index = 0;
-			unsigned alignment = 0;
+			int alignment = 0;
 			LLVMValueRef *parts = NULL;
 			bool pack = false;
 			bool is_vec = type->type_kind == TYPE_SIMD_VECTOR || type->type_kind == TYPE_VECTOR;
@@ -291,20 +329,7 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 				}
 				alignment = expected_align;
 				// Add zeroes
-				if (diff > 0)
-				{
-					if (is_vec)
-					{
-						for (int i = 0; i < diff; i++)
-						{
-							vec_add(parts, llvm_get_zero_raw(element_type_llvm));
-						}
-					}
-					else
-					{
-						vec_add(parts, llvm_emit_const_array_padding(element_type_llvm, diff, &was_modified));
-					}
-				}
+				was_modified |= llvm_emit_const_array_padding(&parts, element_type_llvm, is_vec, diff);
 				LLVMValueRef value = llvm_emit_const_initializer(c, element->init_array_value.element, true);
 				if (LLVMTypeOf(value) != element_type_llvm) was_modified = true;
 				vec_add(parts, value);
@@ -312,15 +337,13 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 			}
 
 			IndexDiff end_diff = (IndexDiff)((ArrayIndex)type->array.len - current_index);
-			if (end_diff > 0)
-			{
-				vec_add(parts, llvm_emit_const_array_padding(element_type_llvm, end_diff, &was_modified));
-			}
+			was_modified |= llvm_emit_const_array_padding(&parts, element_type_llvm, is_vec, end_diff);
+
 			if (was_modified)
 			{
 				return llvm_get_unnamed_struct(c, parts, pack);
 			}
-			if (type_flat_is_vector(type))
+			if (is_vec)
 			{
 				return LLVMConstVector(parts, vec_size(parts));
 			}
@@ -346,12 +369,12 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 
 			// Create the resulting values:
 			LLVMValueRef values[2] = { result, NULL };
-			unsigned value_count = 1;
+			int value_count = 1;
 
 			// Add possible padding as and i8 array.
 			if (union_size > member_size)
 			{
-				values[1] = llvm_emit_const_padding(c, union_size - member_size);
+				values[1] = LLVMConstNull(llvm_const_padding_type(c, union_size - member_size));
 				value_count = 2;
 			}
 
@@ -372,13 +395,13 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 			}
 			Decl *decl = const_init->type->decl;
 			Decl **members = decl->strukt.members;
-			bool is_packed = decl->is_packed;
-			uint32_t count = vec_size(members);
+			bool is_packed = decl->strukt.is_packed;
+			int count = vec_size(members);
 			if (decl->decl_kind == DECL_UNION && count) count = 1;
 			LLVMValueRef *entries = NULL;
 			bool was_modified = false;
 			ByteSize prev_size = 0;
-			for (ArrayIndex i = 0; i < count; i++)
+			for (int i = 0; i < count; i++)
 			{
 				Decl *member = members[i];
 				if (member->padding)
@@ -386,9 +409,10 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 					vec_add(entries, llvm_emit_const_padding(c, member->padding));
 				}
 				LLVMValueRef element = llvm_emit_const_initializer(c, const_init->init_struct[i], true);
+				Type *member_type = lowered_member_type(member);
 				LLVMTypeRef element_type = LLVMTypeOf(element);
 				//ASSERT(LLVMIsConstant(element));
-				if (llvm_get_type(c, member->type) != element_type)
+				if (llvm_get_type(c, member_type) != element_type)
 				{
 					was_modified = true;
 				}
@@ -399,7 +423,7 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 					// Let's look at the old offset.
 					ByteSize old_offset = members[i - 1]->offset;
 					// What is the expected offset we would get?
-					ByteSize new_offset = is_packed ? old_offset + prev_size : aligned_offset(old_offset + prev_size, llvm_abi_alignment(c, element_type));
+					ByteSize new_offset = is_packed ? old_offset + prev_size : aligned_offset((AlignSize)(old_offset + prev_size), llvm_abi_alignment(c, element_type));
 					// Add the padding we have built in.
 					new_offset += member->padding;
 					// If this offset is too small, add const padding.
@@ -417,7 +441,12 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 			}
 			if (was_modified)
 			{
-				return llvm_get_unnamed_struct(c, entries, decl->is_packed);
+				LLVMValueRef value = llvm_get_unnamed_struct(c, entries, is_packed);
+				ByteSize size = llvm_abi_size(c, LLVMTypeOf(value));
+				ByteSize expected = type_size(const_init->type);
+				if (size >= expected) return value;
+				vec_add(entries, llvm_emit_const_padding(c, expected - size));
+				return llvm_get_unnamed_struct(c, entries, is_packed);
 			}
 			return llvm_get_struct_of_type(c, const_init->type, entries, vec_size(entries));
 		}
@@ -425,7 +454,17 @@ LLVMValueRef llvm_emit_const_initializer(GenContext *c, ConstInitializer *const_
 		{
 			BEValue value;
 			llvm_emit_expr_global_value(c, &value, const_init->init_value);
-			return llvm_load_value_store(c, &value);
+			LLVMValueRef val = llvm_load_value_store(c, &value);
+
+			// In some cases we will get a vector here, even if we didn't want it.
+			// So convert it.
+			LLVMTypeRef element_type = LLVMTypeOf(val);
+			if (LLVMGetTypeKind(element_type) == LLVMVectorTypeKind && !type_is_vec(type))
+			{
+				llvm_emit_vec_to_array(c, &value, type);
+				val = llvm_load_value_store(c, &value);
+			}
+			return val;
 		}
 	}
 	UNREACHABLE
@@ -451,7 +490,7 @@ void llvm_emit_ptr_from_array(GenContext *c, BEValue *value)
 			llvm_value_rvalue(c, &member);
 			llvm_value_set_address(c,
 			                       value,
-			                       member.value,
+			                       llvm_value_raw(member),
 			                       type_get_ptr(value->type->array.base), type_abi_alignment(value->type->array.base));
 			return;
 		}
@@ -492,22 +531,46 @@ static void llvm_set_external_reference(LLVMValueRef ref, bool is_weak)
 	LLVMSetVisibility(ref, LLVMDefaultVisibility);
 }
 
-void llvm_set_decl_linkage(GenContext *c, Decl *decl)
+void llvm_set_decl_linkage(GenContext *c, Decl *decl, bool store_nostrip)
 {
 	bool is_var = decl->decl_kind == DECL_VAR;
 	bool is_weak = decl->is_weak_link;
-	bool should_weaken = is_weak || (!decl->is_extern && (decl->is_templated || module_should_weaken(decl->unit->module)));
+	bool should_weaken = decl_should_weaken(decl);
 	LLVMValueRef ref = decl->backend_ref;
 	LLVMValueRef opt_ref = is_var ? decl->var.optional_ref : NULL;
 	bool is_static = is_var && decl->var.is_static;
 	// Static variables in a different modules should be copied to the current module.
-	bool same_module = is_static || decl->unit->module == c->code_module;
+	bool same_module = is_static || llvm_decl_is_same_emitted_module_part(c, decl);
+
+	bool is_runtime = same_module && c->code_module->is_compiler_rt && decl->decl_kind == DECL_FUNC && decl_is_externally_visible(decl);
+	if (same_module && store_nostrip && (decl->no_strip || is_runtime))
+	{
+		LLVMValueRef **list = decl->no_strip ? &c->no_strip : &c->compiler_used;
+		vec_add(*list, ref);
+		if (opt_ref) vec_add(*list, opt_ref);
+	}
+
+	bool in_module = decl->unit->module == c->code_module;
+	bool split_hidden = in_module && c->code_split_total_count > 1 && !is_static && !decl->is_extern && !decl_is_externally_visible(decl);
+
 	if (decl->is_extern || !same_module)
 	{
-		llvm_set_external_reference(ref, should_weaken);
-		if (opt_ref) llvm_set_external_reference(opt_ref, should_weaken);
+		llvm_set_external_reference(ref, should_weaken && !split_hidden);
+		if (opt_ref) llvm_set_external_reference(opt_ref, should_weaken && !split_hidden);
+		if (split_hidden)
+		{
+			LLVMSetVisibility(ref, LLVMHiddenVisibility);
+			if (opt_ref) LLVMSetVisibility(opt_ref, LLVMHiddenVisibility);
+		}
 		return;
 	}
+
+	if (!should_weaken && compiler.platform.use_dso_local)
+	{
+		LLVMSetDSOLocal(ref, true);
+		if (opt_ref) LLVMSetDSOLocal(opt_ref, true);
+	}
+
 	if (decl_is_externally_visible(decl) && !is_static)
 	{
 		if (decl->is_export && compiler.platform.os == OS_TYPE_WIN32  && !compiler.build.win.def && decl->name != kw_main && decl->name != kw_mainstub)
@@ -518,13 +581,25 @@ void llvm_set_decl_linkage(GenContext *c, Decl *decl)
 		{
 			llvm_set_weak(c, ref);
 			if (opt_ref) llvm_set_weak(c, opt_ref);
+			if (is_runtime) LLVMSetVisibility(ref, LLVMHiddenVisibility);
 			return;
 		}
-		LLVMSetVisibility(ref, LLVMDefaultVisibility);
+		LLVMSetVisibility(ref, is_runtime ? LLVMHiddenVisibility : LLVMDefaultVisibility);
 		if (opt_ref) LLVMSetVisibility(opt_ref, LLVMDefaultVisibility);
 		return;
 	}
 
+	if (split_hidden)
+	{
+		if (should_weaken)
+		{
+			llvm_set_weak(c, ref);
+			if (opt_ref) llvm_set_weak(c, opt_ref);
+		}
+		LLVMSetVisibility(ref, LLVMHiddenVisibility);
+		if (opt_ref) LLVMSetVisibility(opt_ref, LLVMHiddenVisibility);
+		return;
+	}
 	LLVMSetLinkage(ref, is_weak ? LLVMLinkerPrivateWeakLinkage : LLVMInternalLinkage);
 	if (opt_ref) LLVMSetLinkage(opt_ref, LLVMInternalLinkage);
 }
@@ -556,14 +631,7 @@ void llvm_emit_global_variable_init(GenContext *c, Decl *decl)
 	Type *var_type = type_lowering(decl->type);
 
 	Expr *init_expr = decl->var.init_expr;
-	// Fold "source" of the init.
-	while (init_expr && init_expr->expr_kind == EXPR_IDENTIFIER)
-	{
-		Decl *inner_decl = decl_flatten(init_expr->ident_expr);
-		if (inner_decl->decl_kind != DECL_VAR) break;
-		if (inner_decl->var.kind != VARDECL_CONST) break;
-		init_expr = inner_decl->var.init_expr;
-	}
+
 	if (init_expr && init_expr->expr_kind != EXPR_OPTIONAL)
 	{
 		if (expr_is_const_initializer(init_expr))
@@ -585,27 +653,34 @@ void llvm_emit_global_variable_init(GenContext *c, Decl *decl)
 	}
 
 
-	LLVMValueRef old = decl->backend_ref;
+	LLVMValueRef old = llvm_decl_current_ref(decl);
 	scratch_buffer_set_extern_decl_name(decl, true);
 	char *name = scratch_buffer_copy();
-	LLVMValueRef global_ref = decl->backend_ref = llvm_add_global_raw(c, name, LLVMTypeOf(init_value), decl->alignment);
-	if (llvm_use_debug(c))
+	LLVMValueRef global_ref = llvm_decl_set_ref(decl, llvm_add_global_raw(c, name, LLVMTypeOf(init_value), decl->alignment));
+	if (llvm_use_debug_variables(c))
 	{
 		SourceLoc *loc = sourcelocptrzero(decl->loc);
+		const char *linkage_name = "";
+		if (decl->has_extname || decl->is_export || decl->var.is_static || decl->var.is_temp)
+		{
+			size_t actual_len;
+			const char *actual_name = LLVMGetValueName2(global_ref, &actual_len);
+			linkage_name = actual_name[0] == '\x01' ? actual_name + 1 : actual_name;
+		}
 		decl->var.backend_debug_ref = LLVMDIBuilderCreateGlobalVariableExpression(
 				c->debug.builder,
 				c->debug.file.debug_file,
 				decl->name,
 				strlen(decl->name),
-				name,
-				strlen(name),
+				linkage_name,
+				strlen(linkage_name),
 				c->debug.file.debug_file,
 				loc && loc->row ? loc->row : 1,
 				llvm_get_debug_type(c, decl->type),
 				decl_is_local(decl),
 				LLVMDIBuilderCreateExpression(c->debug.builder, NULL, 0),
 				NULL,
-				decl->alignment * 8);
+				(uint32_t)decl->alignment * 8);
 		LLVMGlobalSetMetadata(llvm_get_ref(c, decl), 0, decl->var.backend_debug_ref);
 	}
 
@@ -621,6 +696,8 @@ void llvm_emit_global_variable_init(GenContext *c, Decl *decl)
 	if (decl->attrs_resolved && decl->attrs_resolved->section)
 	{
 		LLVMSetSection(global_ref, decl->attrs_resolved->section);
+		// Redzones would break code walking the section as an array.
+		if (compiler.build.feature.sanitize_address) LLVMSetNoSanitizeAddress(global_ref);
 	}
 	llvm_set_global_tls(decl);
 
@@ -657,10 +734,10 @@ void llvm_emit_global_variable_init(GenContext *c, Decl *decl)
 		LLVMDeleteGlobal(old);
 	}
 
-	llvm_set_decl_linkage(c, decl);
+	llvm_set_decl_linkage(c, decl, true);
 
 }
-static void gencontext_verify_ir(GenContext *context)
+static bool gencontext_verify_ir(GenContext *context)
 {
 	char *error = NULL;
 	ASSERT(context->module);
@@ -670,13 +747,18 @@ static void gencontext_verify_ir(GenContext *context)
 		{
 			eprintf("----------------------------------IR integrity failure:\n");
 			LLVMDumpModule(context->module);
-			error_exit("Could not verify IR: %s", error);
+			eprintf("Could not verify IR: %s\n", error);
 		}
-		error_exit("Could not verify module IR.");
+		else
+		{
+			eprintf("Could not verify module IR.\n");
+		}
+		return false;
 	}
+	return true;
 }
 
-static void llvm_emit_file(GenContext *c, const char *filename, LLVMCodeGenFileType llvm_codegen_type, bool clone_module)
+static bool llvm_emit_file(GenContext *c, const char *filename, LLVMCodeGenFileType llvm_codegen_type, bool clone_module)
 {
 	DEBUG_LOG("Target: %s", compiler.platform.target_triple);
 	LLVMModuleRef module = clone_module ? LLVMCloneModule(c->module) : c->module;
@@ -717,23 +799,26 @@ static void llvm_emit_file(GenContext *c, const char *filename, LLVMCodeGenFileT
 	}
 	fclose(file);
 	LLVMDisposeMemoryBuffer(buffer);
-	return;
+	return true;
 ERR:
 	if (file) fclose(file);
 	if (buffer) LLVMDisposeMemoryBuffer(buffer);
-	error_exit("Could not emit '%s': %s", filename, err);
+	eprintf("Could not emit '%s': %s\n", filename, err);
+	return false;
 }
 
-void gencontext_print_llvm_ir(GenContext *context)
+bool gencontext_print_llvm_ir(GenContext *context)
 {
 	char *err = NULL;
 	if (LLVMPrintModuleToFile(context->module, context->ir_filename, &err))
 	{
-		error_exit("Could not emit ir '%s' to file: %s", context->ir_filename, err);
+		eprintf("Could not emit ir '%s' to file: %s\n", context->ir_filename, err);
+		return false;
 	}
+	return true;
 }
 
-INLINE LLVMValueRef llvm_emit_alloca_internal(GenContext *c, LLVMTypeRef type, unsigned alignment, const char *name)
+INLINE LLVMValueRef llvm_emit_alloca_internal(GenContext *c, LLVMTypeRef type, int alignment, const char *name)
 {
 	ASSERT(c->current_block);
 	ASSERT(LLVMGetTypeKind(type) != LLVMVoidTypeKind);
@@ -753,7 +838,7 @@ BEValue llvm_emit_alloca_b(GenContext *c, Type *type, const char *name)
 	type = type_lowering(type);
 	if (type->type_kind == TYPE_VECTOR)
 	{
-		type = type_get_vector(type->array.base, TYPE_SIMD_VECTOR, type->array.len);
+		type = type_get_vector(type->array.base, TYPE_SIMD_VECTOR, (int)type->array.len);
 	}
 	LLVMTypeRef llvm_type = llvm_get_type(c, type);
 	AlignSize alignment = type_alloca_alignment(type);
@@ -770,7 +855,7 @@ BEValue llvm_emit_alloca_b_realign(GenContext *c, Type *type, AlignSize alignmen
 	return (BEValue){.value = alloca, .alignment = alignment, .kind = BE_ADDRESS, .type = type};
 }
 
-LLVMValueRef llvm_emit_alloca(GenContext *c, LLVMTypeRef type, unsigned alignment, const char *name)
+LLVMValueRef llvm_emit_alloca(GenContext *c, LLVMTypeRef type, int alignment, const char *name)
 {
 	return llvm_emit_alloca_internal(c, type, alignment, name);
 }
@@ -787,7 +872,7 @@ void llvm_emit_local_var_alloca(GenContext *c, Decl *decl)
 {
 	ASSERT(!decl->var.is_static && decl->var.kind != VARDECL_CONST);
 	llvm_emit_and_set_decl_alloca(c, decl);
-	if (llvm_use_debug(c))
+	if (llvm_use_debug_variables(c))
 	{
 		llvm_emit_debug_local_var(c, decl);
 	}
@@ -807,7 +892,7 @@ static bool intrinsics_setup = false;
 LLVMAttributes attribute_id;
 LLVMIntrinsics intrinsic_id;
 
-static void llvm_codegen_setup()
+static void llvm_codegen_setup(void)
 {
 	if (intrinsics_setup) return;
 
@@ -922,6 +1007,7 @@ static void llvm_codegen_setup()
 
 	attribute_id.afn = lookup_attribute("afn");
 	attribute_id.align = lookup_attribute("align");
+	attribute_id.alignstack = lookup_attribute("alignstack");
 	attribute_id.alwaysinline = lookup_attribute("alwaysinline");
 	attribute_id.arcp = lookup_attribute("arcp");
 	attribute_id.byval = lookup_attribute("byval");
@@ -935,12 +1021,15 @@ static void llvm_codegen_setup()
 	attribute_id.nnan = lookup_attribute("nnan");
 	attribute_id.noalias = lookup_attribute("noalias");
 	attribute_id.noinline = lookup_attribute("noinline");
+	attribute_id.nomerge = lookup_attribute("nomerge");
+	attribute_id.noredzone = lookup_attribute("noredzone");
 	attribute_id.noreturn = lookup_attribute("noreturn");
 	attribute_id.nounwind = lookup_attribute("nounwind");
 	attribute_id.nsz = lookup_attribute("nsz");
 	attribute_id.optnone = lookup_attribute("optnone");
 	attribute_id.optsize = lookup_attribute("optsize");
 	attribute_id.minsize = lookup_attribute("minsize");
+	attribute_id.noimplicitfloat = lookup_attribute("noimplicitfloat");
 	attribute_id.readonly = lookup_attribute("readonly");
 	attribute_id.reassoc = lookup_attribute("reassoc");
 	attribute_id.sanitize_address = lookup_attribute("sanitize_address");
@@ -949,6 +1038,8 @@ static void llvm_codegen_setup()
 	attribute_id.sext = lookup_attribute("signext");
 	attribute_id.sret = lookup_attribute("sret");
 	attribute_id.ssp = lookup_attribute("ssp");
+	attribute_id.sspstrong = lookup_attribute("sspstrong");
+	attribute_id.sspreq = lookup_attribute("sspreq");
 	attribute_id.target_features = lookup_attribute("target-features");
 	attribute_id.uwtable = lookup_attribute("uwtable");
 	attribute_id.writeonly = lookup_attribute("writeonly");
@@ -962,13 +1053,6 @@ void llvm_set_comdat(GenContext *c, LLVMValueRef global)
 	LLVMComdatRef comdat = LLVMGetOrInsertComdat(c->module, LLVMGetValueName(global));
 	LLVMSetComdatSelectionKind(comdat, LLVMAnyComdatSelectionKind);
 	LLVMSetComdat(global, comdat);
-}
-
-void llvm_set_selector_linkage(GenContext *c, LLVMValueRef selector)
-{
-	LLVMSetVisibility(selector, LLVMDefaultVisibility);
-	LLVMSetLinkage(selector, LLVMLinkOnceODRLinkage);
-	llvm_set_comdat(c, selector);
 }
 
 void llvm_set_linkonce(GenContext *c, LLVMValueRef global)
@@ -985,7 +1069,7 @@ void llvm_value_set_int(GenContext *c, BEValue *value, Type *type, uint64_t i)
 
 bool llvm_value_is_const(BEValue *value)
 {
-	return LLVMIsConstant(value->value);
+	return LLVMIsConstant(llvm_value_raw(*value));
 }
 
 void llvm_value_set_decl(GenContext *c, BEValue *value, Decl *decl)
@@ -1042,14 +1126,14 @@ static void llvm_emit_type_decls(GenContext *context, Decl *decl)
 		case DECL_UNION:
 		case DECL_ENUM:
 		case DECL_BITSTRUCT:
-		case DECL_CONSTDEF:
+		case DECL_CONSTSET:
 			llvm_get_typeid(context, decl->type);
 			break;
 	}
 }
 
 
-static inline void llvm_optimize(GenContext *c)
+static inline bool llvm_optimize(GenContext *c)
 {
 	bool should_debug = false;
 #ifndef NDEBUG
@@ -1100,40 +1184,96 @@ static inline void llvm_optimize(GenContext *c)
 	};
 	if (!llvm_run_passes(c->module, c->machine, &passes))
 	{
-		error_exit("Failed to run passes.");
+		eprintf("Failed to run passes.\n");
+		return false;
 	}
+	return true;
 }
 
-const char *llvm_codegen(void *context)
+bool llvm_codegen(void *context, const char **out_name)
 {
+	*out_name = NULL;
 	GenContext *c = context;
-	if (!compiler_should_output_file(c->base_name)) return NULL;
-	llvm_optimize(c);
+	if (!compiler_should_output_file(c->base_name)) return true;
+	BenchTime start = c->timing ? benchstart() : (BenchTime){ 0 };
+	if (c->failed || !llvm_optimize(c)) return false;
 
 	// Serialize the LLVM IR, if requested, also verify the IR in this case
 	if (compiler.build.emit_llvm)
 	{
-		gencontext_print_llvm_ir(c);
-		gencontext_verify_ir(c);
+		bool success = gencontext_print_llvm_ir(c) && gencontext_verify_ir(c);
+		if (!success) return false;
 	}
 
-	const char *object_name = NULL;
 	if (compiler.build.emit_asm)
 	{
 		// Clone if there will be object file output.
-		llvm_emit_file(c, c->asm_filename, LLVMAssemblyFile, compiler.build.emit_object_files);
+		if (!llvm_emit_file(c, c->asm_filename, LLVMAssemblyFile, compiler.build.emit_object_files)) return false;
 	}
 
 	if (compiler.build.emit_object_files)
 	{
-		llvm_emit_file(c, c->object_filename, LLVMObjectFile, false);
-		object_name = c->object_filename;
+		if (!llvm_emit_file(c, c->object_filename, LLVMObjectFile, false)) return false;
+		*out_name = c->object_filename;
 	}
+
+	if (c->failed) return false;
+	if (c->timing) c->timing->codegen_time = benchmark(start);
 
 	gencontext_end_module(c);
 	gencontext_destroy(c);
 
-	return object_name;
+	return true;
+}
+
+/**
+ * Load an external LLVM IR (.ll) or bitcode (.bc) file. Like llvm_gen this runs on the main thread, leaving only optimizing and emitting to the tasks.
+ * The module is retargeted to the compilation target, just as for the modules generated from C3.
+ */
+void *llvm_load_ir_file(const char *filename, const char *object_filename)
+{
+	char *err = NULL;
+	LLVMContextRef context = LLVMContextCreate();
+	LLVMMemoryBufferRef buffer = NULL;
+	if (LLVMCreateMemoryBufferWithContentsOfFile(filename, &buffer, &err))
+	{
+		error_exit("Could not read '%s': %s", filename, err);
+	}
+	// This accepts both textual IR and bitcode, and takes ownership of the buffer.
+	LLVMModuleRef module = NULL;
+	if (LLVMParseIRInContext(context, buffer, &module, &err))
+	{
+		error_exit("Could not parse '%s': %s", filename, err);
+	}
+	if (LLVMVerifyModule(module, LLVMReturnStatusAction, &err))
+	{
+		error_exit("Invalid LLVM IR in '%s': %s", filename, err);
+	}
+	LLVMDisposeMessage(err);
+	GenContext *c = ccalloc(sizeof(GenContext), 1);
+	c->context = context;
+	c->module = module;
+	c->object_filename = object_filename;
+	c->machine = llvm_target_machine_create();
+	c->target_data = LLVMCreateTargetDataLayout(c->machine);
+	// Retarget before optimizing, so the passes see the layout of the target and not the one of the file.
+	LLVMSetModuleDataLayout(c->module, c->target_data);
+	LLVMSetTarget(c->module, compiler.platform.target_triple);
+	return c;
+}
+
+bool llvm_codegen_ir_file(void *context, const char **out_name)
+{
+	*out_name = NULL;
+	GenContext *c = context;
+	bool ok = llvm_optimize(c) && llvm_emit_file(c, c->object_filename, LLVMObjectFile, false);
+	if (ok) *out_name = c->object_filename;
+	LLVMDisposeTargetData(c->target_data);
+	LLVMDisposeTargetMachine(c->machine);
+	LLVMDisposeModule(c->module);
+	LLVMContextDispose(c->context);
+	free(c);
+	return ok;
 }
 
 
@@ -1141,17 +1281,17 @@ void llvm_add_global_decl(GenContext *c, Decl *decl)
 {
 	ASSERT_SPAN(decl, decl->var.kind == VARDECL_GLOBAL || decl->var.kind == VARDECL_CONST);
 
-	bool same_module = decl->unit->module == c->code_module;
+	bool same_module_part = llvm_decl_is_same_emitted_module_part(c, decl);
 	LLVMTypeRef type = llvm_get_type(c, decl->type);
-	if (same_module)
+	if (same_module_part)
 	{
 		// If we initialize it later, we must use a temp name.
-		decl->backend_ref = llvm_add_global_raw(c, ".tempglobal", type, decl->alignment);
+		llvm_decl_set_ref(decl, llvm_add_global_raw(c, ".tempglobal", type, decl->alignment));
 	}
 	else
 	{
 		scratch_buffer_set_extern_decl_name(decl, true);
-		decl->backend_ref = llvm_add_global_raw(c, scratch_buffer_to_string(), type, decl->alignment);
+		llvm_decl_set_ref(decl, llvm_add_global_raw(c, scratch_buffer_to_string(), type, decl->alignment));
 	}
 	if (decl->var.kind == VARDECL_CONST)
 	{
@@ -1164,7 +1304,7 @@ void llvm_add_global_decl(GenContext *c, Decl *decl)
 		scratch_buffer_append(".f");
 		decl->var.optional_ref = llvm_add_global_raw(c, scratch_buffer_to_string(), fault, 0);
 	}
-	llvm_set_decl_linkage(c, decl);
+	llvm_set_decl_linkage(c, decl, !same_module_part);
 	llvm_set_global_tls(decl);
 }
 
@@ -1196,16 +1336,21 @@ static void llvm_emit_param_attributes(GenContext *c, LLVMValueRef function, ABI
 		ASSERT(index == last_index);
 		llvm_attribute_add(c, function, attribute_id.sext, index);
 	}
+	if (info->attributes.stack_align)
+	{
+		ASSERT(index == last_index);
+		llvm_attribute_add_int(c, function, attribute_id.alignstack, info->attributes.stack_align, index);
+	}
 	if (info->attributes.by_reg)
 	{
-		llvm_attribute_add_range(c, function, attribute_id.inreg, index, last_index);
+		llvm_attribute_add_range(c, function, attribute_id.inreg, index, last_index); // NOLINT
 	}
 	switch (info->kind)
 	{
 		case ABI_ARG_DIRECT:
 			if (decl && decl->var.no_alias)
 			{
-				llvm_attribute_add(c, function, attribute_id.noalias, 1);
+				llvm_attribute_add(c, function, attribute_id.noalias, index);
 			}
 			break;
 		case ABI_ARG_EXPAND:
@@ -1234,6 +1379,71 @@ static void llvm_emit_param_attributes(GenContext *c, LLVMValueRef function, ABI
 
 }
 
+INLINE void llvm_emit_stack_protector_attributes(GenContext *c, LLVMValueRef function, Decl *decl)
+{
+	StackProtector stack_protector = (StackProtector)decl->func_decl.stack_protector - 1;
+	if (stack_protector == STACK_PROTECTOR_NOT_SET)
+	{
+		stack_protector = decl->func_decl.attr_naked ? STACK_PROTECTOR_NONE : compiler.build.stack_protector;
+	}
+	if (stack_protector == STACK_PROTECTOR_NOT_SET)
+	{
+		switch (compiler.platform.os)
+		{
+			case OS_TYPE_OPENBSD:
+				stack_protector = STACK_PROTECTOR_STRONG;
+				break;
+			case OS_TYPE_MACOSX:
+			case OS_TYPE_IOS:
+				stack_protector = STACK_PROTECTOR_BASIC;
+				break;
+			default:
+				stack_protector = STACK_PROTECTOR_NONE;
+		}
+	}
+	switch (stack_protector)
+	{
+		case STACK_PROTECTOR_BASIC:
+			llvm_attribute_add(c, function, attribute_id.ssp, -1);
+			llvm_attribute_add_string(c, function, "stack-protector-buffer-size", "8", -1);
+			break;
+		case STACK_PROTECTOR_STRONG:
+			llvm_attribute_add(c, function, attribute_id.sspstrong, -1);
+			break;
+		case STACK_PROTECTOR_ALL:
+			llvm_attribute_add(c, function, attribute_id.sspreq, -1);
+			break;
+		default:
+			break;
+	}
+}
+
+INLINE void llvm_emit_stack_probe_attributes(GenContext *c, LLVMValueRef function, Decl *decl)
+{
+	StackProbe stack_probe = (StackProbe)decl->func_decl.stack_probe - 1;
+	if (stack_probe == STACK_PROBE_NOT_SET)
+	{
+		stack_probe = decl->func_decl.attr_naked ? STACK_PROBE_NONE : compiler.build.stack_probe;
+	}
+	switch (stack_probe)
+	{
+		case STACK_PROBE_NONE:
+			llvm_attribute_add_string(c, function, "no-stack-arg-probe", "", -1);
+			break;
+		case STACK_PROBE_INLINE:
+			llvm_attribute_add_string(c, function, "probe-stack", "inline-asm", -1);
+			break;
+		default:
+			break;
+	}
+	if (compiler.build.stack_probe_size != DEFAULT_STACK_PROBE_SIZE)
+	{
+		char probe_size_str[32];
+		snprintf(probe_size_str, 32, "%u", compiler.build.stack_probe_size);
+		llvm_attribute_add_string(c, function, "stack-probe-size", probe_size_str, -1);
+	}
+}
+
 void llvm_append_function_attributes(GenContext *c, Decl *decl)
 {
 	FunctionPrototype *prototype = type_get_resolved_prototype(decl->type);
@@ -1241,34 +1451,48 @@ void llvm_append_function_attributes(GenContext *c, Decl *decl)
 	LLVMValueRef function = decl->backend_ref;
 	ABIArgInfo *ret_abi_info = prototype->ret_abi_info;
 	llvm_emit_param_attributes(c, function, ret_abi_info, true, 0, 0, NULL);
+	llvm_emit_stack_protector_attributes(c, function, decl);
+	llvm_emit_stack_probe_attributes(c, function, decl);
 	if (c->debug.enable_stacktrace)
 	{
 		llvm_attribute_add_string(c, function, "frame-pointer", "all", -1);
-		llvm_attribute_add(c, function, attribute_id.ssp, -1);
 	}
-	llvm_attribute_add_string(c, function, "stack-protector-buffer-size", "8", -1);
+	if (compiler.build.feature.implicit_float == IMPLICIT_FLOAT_OFF)
+	{
+		llvm_attribute_add(c, function, attribute_id.noimplicitfloat, -1);
+	}
 	llvm_attribute_add_string(c, function, "no-trapping-math", "true", -1);
 	int offset = prototype->ret_rewrite == RET_OPTIONAL_VALUE ? 1 : 0;
 
-	Signature *sig = prototype->raw_type->function.signature;
-	for (unsigned i = offset; i < prototype->param_count; i++)
+	Decl **params = decl->func_decl.signature.params;
+	for (int i = offset; i < prototype->param_count; i++)
 	{
 		ABIArgInfo *info = prototype->abi_args[i];
-		Decl *param_decl = sig->params[i - offset];
-		llvm_emit_param_attributes(c, function, info, false, info->param_index_start + 1, info->param_index_end, param_decl);
+		llvm_emit_param_attributes(c, function, info, false, info->param_index_start + 1, info->param_index_end, *(params++));
+		if (info->rewrite != PARAM_RW_EXPAND_ELEMENTS) continue;
+		info = prototype->abi_args[++i];
+		llvm_emit_param_attributes(c, function, info, false, info->param_index_start + 1, info->param_index_end, NULL);
 	}
 	// We ignore decl->func_decl.attr_inline and place it in every call instead.
 	if (decl->func_decl.attr_noinline)
 	{
 		llvm_attribute_add(c, function, attribute_id.noinline, -1);
 	}
+	if (compiler.platform.noredzone || decl->func_decl.attr_noredzone)
+	{
+		llvm_attribute_add(c, function, attribute_id.noredzone, -1);
+	}
 	if (decl->func_decl.signature.attrs.noreturn)
 	{
 		llvm_attribute_add(c, function, attribute_id.noreturn, -1);
 	}
+	if (compiler.build.arch_os_target == OPENBSD_X64)
+	{
+		llvm_attribute_add_string(c, function, "no-jump-tables", "true", -1);
+	}
 	if (decl->is_export && arch_is_wasm(compiler.platform.arch))
 	{
-		if (c->code_module == decl->unit->module)
+		if (llvm_decl_is_same_emitted_module_part(c, decl))
 		{
 			scratch_buffer_set_extern_decl_name(decl, true);
 			llvm_attribute_add_string(c, function, "wasm-export-name", scratch_buffer_to_string(), -1);
@@ -1346,18 +1570,38 @@ static LLVMValueRef llvm_create_fault(GenContext *c, Decl *decl)
 		LLVMSetInitializer(fault, llvm_emit_string_const(c, new_name, scratch_buffer_to_string()));
 	}
 	llvm_set_linkonce(c, fault);
-	decl->backend_ref = fault;
-	return fault;
+	return llvm_decl_set_ref(decl, fault);
+}
+
+static bool llvm_decl_has_global_ref(Decl *decl)
+{
+	switch (decl->decl_kind)
+	{
+		case DECL_FUNC:
+		case DECL_FAULT:
+			return true;
+		case DECL_VAR:
+			switch (decl->var.kind)
+			{
+				case VARDECL_GLOBAL:
+				case VARDECL_CONST:
+				case VARDECL_UNWRAPPED:
+					return true;
+				case VARDECL_LOCAL:
+					return decl->var.is_static;
+				default:
+					return false;
+			}
+		default:
+			return false;
+	}
 }
 
 LLVMValueRef llvm_get_ref(GenContext *c, Decl *decl)
 {
 	ASSERT(!decl->is_value);
-	LLVMValueRef backend_ref = decl->backend_ref;
-	if (backend_ref)
-	{
-		if (!LLVMIsAGlobalValue(backend_ref) || LLVMGetGlobalParent(backend_ref) == c->module) return backend_ref;
-	}
+	LLVMValueRef backend_ref = llvm_decl_has_global_ref(decl) ? llvm_decl_current_ref(decl) : decl->backend_ref;
+	if (backend_ref) return backend_ref;
 	switch (decl->decl_kind)
 	{
 		case DECL_ERASED:
@@ -1366,33 +1610,30 @@ LLVMValueRef llvm_get_ref(GenContext *c, Decl *decl)
 		case DECL_VAR:
 			if (decl->var.kind == VARDECL_UNWRAPPED)
 			{
-				return decl->backend_ref = llvm_get_ref(c, decl->var.alias);
+				return llvm_decl_set_ref(decl, llvm_get_ref(c, decl->var.alias));
 			}
 			ASSERT_SPAN(decl, decl->var.kind == VARDECL_GLOBAL || decl->var.kind == VARDECL_CONST);
 			llvm_add_global_decl(c, decl);
 			return decl->backend_ref;
 		case DECL_FUNC:
-			if (decl->func_decl.attr_interface_method)
-			{
-				return decl->backend_ref = llvm_get_selector(c, decl->name);
-			}
+			ASSERT_SPAN(decl, !decl->func_decl.attr_interface_method);
 			LLVMTypeRef type = llvm_get_type(c, decl->type);
 			scratch_buffer_set_extern_decl_name(decl, true);
 			if (decl->name == kw_memcmp && c->memcmp_function)
 			{
-				backend_ref = decl->backend_ref = c->memcmp_function;
+				backend_ref = llvm_decl_set_ref(decl, c->memcmp_function);
 			}
 			else
 			{
 				const char *name = scratch_buffer_to_string();
 				if (decl->is_extern && (backend_ref = LLVMGetNamedFunction(c->module, name))) // NOLINT
 				{
-					return decl->backend_ref = backend_ref;
+					return llvm_decl_set_ref(decl, backend_ref);
 				}
-				backend_ref = decl->backend_ref = LLVMAddFunction(c->module, name, type);
+				backend_ref = llvm_decl_set_ref(decl, LLVMAddFunction(c->module, name, type));
 			}
 			llvm_append_function_attributes(c, decl);
-			llvm_set_decl_linkage(c, decl);
+			llvm_set_decl_linkage(c, decl, true);
 			return backend_ref;
 		case DECL_ALIAS:
 			return llvm_get_ref(c, decl->define_decl.alias);
@@ -1404,7 +1645,7 @@ LLVMValueRef llvm_get_ref(GenContext *c, Decl *decl)
 		case DECL_CT_ASSERT:
 		case DECL_TYPEDEF:
 		case DECL_ENUM:
-		case DECL_CONSTDEF:
+		case DECL_CONSTSET:
 		case DECL_ENUM_CONSTANT:
 		case DECL_IMPORT:
 		case DECL_ALIAS_PATH:
@@ -1430,7 +1671,7 @@ LLVMValueRef llvm_get_ref(GenContext *c, Decl *decl)
 }
 
 
-INLINE GenContext *llvm_gen_tests(Module** modules, unsigned module_count, LLVMContextRef shared_context)
+INLINE GenContext *llvm_gen_tests(Module** modules, int module_count, LLVMContextRef shared_context)
 {
 	Path *test_path = path_create_from_string("_$test", 5, 0);
 	Module *test_module = compiler_find_or_create_module(test_path);
@@ -1439,14 +1680,14 @@ INLINE GenContext *llvm_gen_tests(Module** modules, unsigned module_count, LLVMC
 	compiler.build.debug_info = DEBUG_INFO_NONE;
 
 	GenContext *c = cmalloc(sizeof(GenContext));
-	gencontext_init(c, test_module, shared_context);
+	gencontext_init(c, test_module, shared_context, 0, 1);
 	gencontext_begin_module(c);
 
 	LLVMValueRef *names = NULL;
 	LLVMValueRef *decls = NULL;
 
 	LLVMTypeRef opt_test = LLVMFunctionType(llvm_get_type(c, type_fault), NULL, 0, false);
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 		FOREACH(Decl *, test, module->tests)
@@ -1461,7 +1702,7 @@ INLINE GenContext *llvm_gen_tests(Module** modules, unsigned module_count, LLVMC
 			vec_add(decls, ref);
 		}
 	}
-	unsigned test_count = vec_size(decls);
+	int test_count = vec_size(decls);
 	LLVMValueRef name_ref;
 	LLVMValueRef decl_ref;
 
@@ -1495,11 +1736,13 @@ INLINE GenContext *llvm_gen_tests(Module** modules, unsigned module_count, LLVMC
 	LLVMSetInitializer(decl_list, llvm_emit_aggregate_two(c, decls_array_type, decl_ref, count));
 
 	compiler.build.debug_info = actual_debug_info;
+	c->module_size = LLVMGetModuleInstructionCount(c->module);
+
 	return c;
 }
 
 
-INLINE GenContext *llvm_gen_benchmarks(Module** modules, unsigned module_count, LLVMContextRef shared_context)
+INLINE GenContext *llvm_gen_benchmarks(Module** modules, int module_count, LLVMContextRef shared_context)
 {
 	Path *benchmark_path = path_create_from_string("$benchmark", 10, 0);
 	Module *benchmark_module = compiler_find_or_create_module(benchmark_path);
@@ -1507,14 +1750,14 @@ INLINE GenContext *llvm_gen_benchmarks(Module** modules, unsigned module_count, 
 	DebugInfo actual_debug_info = compiler.build.debug_info;
 	compiler.build.debug_info = DEBUG_INFO_NONE;
 	GenContext *c = cmalloc(sizeof(GenContext));
-	gencontext_init(c, benchmark_module, shared_context);
+	gencontext_init(c, benchmark_module, shared_context, 0, 1);
 	gencontext_begin_module(c);
 
 	LLVMValueRef *names = NULL;
 	LLVMValueRef *decls = NULL;
 
 	LLVMTypeRef opt_benchmark = LLVMFunctionType(llvm_get_type(c, type_fault), NULL, 0, false);
-	for (unsigned i = 0; i < module_count; i++)
+	for (int i = 0; i < module_count; i++)
 	{
 		Module *module = modules[i];
 		FOREACH(Decl *, benchmark, module->benchmarks)
@@ -1529,7 +1772,7 @@ INLINE GenContext *llvm_gen_benchmarks(Module** modules, unsigned module_count, 
 			vec_add(decls, ref);
 		}
 	}
-	unsigned benchmark_count = vec_size(decls);
+	int benchmark_count = vec_size(decls);
 	LLVMValueRef name_ref;
 	LLVMValueRef decl_ref;
 
@@ -1563,10 +1806,379 @@ INLINE GenContext *llvm_gen_benchmarks(Module** modules, unsigned module_count, 
 	LLVMSetInitializer(decl_list, llvm_emit_aggregate_two(c, decls_array_type, decl_ref, count));
 
 	compiler.build.debug_info = actual_debug_info;
+	c->module_size = LLVMGetModuleInstructionCount(c->module);
+
 	return c;
 }
 
-void **llvm_gen(Module** modules, unsigned module_count)
+static void llvm_finish_module(GenContext *c)
+{
+	if (llvm_use_debug(c))
+	{
+		LLVMDIBuilderFinalize(c->debug.builder);
+		LLVMDisposeDIBuilder(c->debug.builder);
+	}
+
+	if (compiler.build.test_output)
+	{
+		//  If it's in test then we want to serialize the IR before it is optimized.
+		bool success = gencontext_print_llvm_ir(c) && gencontext_verify_ir(c);
+		if (!success) exit_compiler(EXIT_FAILURE);
+	}
+}
+
+
+static int gen_context_cmp(const void* c1, const void* c2)
+{
+	GenContext *ctx1 = *((GenContext**)c1);
+	GenContext *ctx2 = *((GenContext**)c2);
+	unsigned x = ctx1->module_size;
+	unsigned y = ctx2->module_size;
+	if (x > y) return 1;
+	if (y > x) return -1;
+	return 0;
+}
+
+typedef struct
+{
+	Decl *decl;
+	int instructions;
+	int instances;
+	double analysis_time;
+	double ir_gen_time;
+} FunctionSize;
+
+static FunctionSize *function_sizes = NULL;
+static StatsEntry **module_timings = NULL;
+
+static StatsOrigin function_origin(Decl *decl)
+{
+	return decl->is_synthetic ? STATS_ORIGIN_GENERATED : stats_module_origin(decl->unit->module);
+}
+
+void llvm_stats_record_function(Decl *decl, int instructions, double ir_gen_time)
+{
+	compiler.stats.functions++;
+	compiler.stats.origins[function_origin(decl)].functions++;
+	if (!compiler.build.collect_stats_lists) return;
+	vec_add(function_sizes, ((FunctionSize) { .decl = decl, .instructions = instructions, .instances = 1, .ir_gen_time = ir_gen_time }));
+}
+
+static StatsEntry *module_timing_new(const char *name, StatsOrigin origin)
+{
+	StatsEntry *timing = ccalloc(1, sizeof(StatsEntry));
+	timing->name = name;
+	timing->origin = origin;
+	vec_add(module_timings, timing);
+	return timing;
+}
+
+// Account a generated module, so that it is in the totals and gets its codegen timed.
+static GenContext *llvm_stats_add_context(GenContext *context, StatsOrigin origin, double ir_gen_time)
+{
+	if (!compiler.build.collect_stats || !context) return context;
+	compiler.stats.ir_instructions += context->module_size;
+	compiler.stats.origins[origin].ir_instructions += context->module_size;
+	StatsEntry *timing = module_timing_new(context->base_name, origin);
+	timing->instructions = context->module_size;
+	timing->ir_gen_time = ir_gen_time;
+	context->timing = timing;
+	return context;
+}
+
+static GenContext *llvm_gen_module_with_stats(Module *module, LLVMContextRef shared_context, int code_split_part, int code_split_total_count)
+{
+	if (!compiler.build.collect_stats) return llvm_gen_module(module, shared_context, code_split_part, code_split_total_count);
+	BenchTime start = benchstart();
+	GenContext *context = llvm_gen_module(module, shared_context, code_split_part, code_split_total_count);
+	if (!context) return NULL;
+	llvm_stats_add_context(context, stats_module_origin(module), benchmark(start));
+	if (code_split_part) return context;
+	// A file with several modules counts for each of them.
+	FOREACH(CompilationUnit *, unit, module->units) context->timing->lines += stats_physical_lines(unit->file);
+	if (!compiler.build.collect_stats_lists) return context;
+	FOREACH(FunctionAnalysisTime, entry, compiler.stats.function_analysis_times)
+	{
+		if (entry.decl->unit->module == module) context->timing->analysis_time += entry.time; // NOLINT
+	}
+	return context;
+}
+
+static void llvm_emit_panic_function(GenContext *c, PanicVariant *variant)
+{
+	LLVMValueRef func = llvm_get_panic_function(c, variant->id, variant->types);
+	llvm_set_weak(c, func);
+	c->cur_func.ref = func;
+	c->builder = llvm_create_function_entry(c, func, &c->current_block);
+	c->first_block = c->current_block;
+	c->alloca_point = LLVMBuildAlloca(c->builder, LLVMInt32TypeInContext(c->context), "alloca_point");
+	DebugScope scope;
+	if (llvm_use_debug(c))
+	{
+		llvm_emit_debug_artificial_function(c, func);
+		scope = (DebugScope) { .lexical_block = c->debug.function };
+		c->debug.block_stack = &scope;
+		LLVMSetCurrentDebugLocation2(c->builder, LLVMDIBuilderCreateDebugLocation(c->context, 0, 0, c->debug.function, NULL));
+		c->last_emitted_loc = 0;
+	}
+	llvm_emit_panic_function_body(c, variant->id, variant->types, func);
+	if (llvm_use_debug(c))
+	{
+		c->debug.block_stack = NULL;
+		LLVMDIBuilderFinalizeSubprogram(c->debug.builder, c->debug.function);
+		c->debug.function = NULL;
+	}
+	LLVMInstructionEraseFromParent(c->alloca_point);
+	c->alloca_point = NULL;
+	LLVMDisposeBuilder(c->builder);
+}
+
+INLINE GenContext *llvm_gen_panic_functions(LLVMContextRef shared_context)
+{
+	Path *path = path_create_from_string(PANIC_MODULE_NAME, sizeof(PANIC_MODULE_NAME) - 1, 0);
+	Module *module = compiler_find_or_create_module(path);
+	CompilationUnit *unit = compiler.context.core_unit;
+
+	GenContext *c = cmalloc(sizeof(GenContext));
+	gencontext_init(c, module, shared_context, 0, 1);
+	gencontext_begin_module(c);
+	gencontext_init_file_emit(c, unit);
+	c->debug.compile_unit = unit->llvm.debug_compile_unit;
+	c->debug.file = (DebugFile){ .debug_file = unit->llvm.debug_file, .file_id = unit->file->file_id };
+
+	for (int i = 0; i < vec_size(compiler.context.panic_variants); i++)
+	{
+		llvm_emit_panic_function(c, &compiler.context.panic_variants[i]);
+	}
+	c->builder = c->global_builder;
+	c->cur_func.ref = NULL;
+
+	llvm_finish_module(c);
+	c->module_size = LLVMGetModuleInstructionCount(c->module);
+
+	return c;
+}
+
+static GenContext *llvm_find_panic_module(GenContext **gen_contexts)
+{
+	FOREACH(GenContext *, c, gen_contexts)
+	{
+		if (str_eq(c->code_module->name->module, PANIC_MODULE_NAME)) return c;
+	}
+	return NULL;
+}
+
+static void llvm_merge_panic_module(GenContext *real_module, GenContext *generated)
+{
+	LLVMLinkModules2(real_module->module, generated->module);
+	gencontext_destroy(generated);
+	real_module->module_size = LLVMGetModuleInstructionCount(real_module->module);
+	if (compiler.build.test_output)
+	{
+		if (!gencontext_print_llvm_ir(real_module) || !gencontext_verify_ir(real_module)) exit_compiler(EXIT_FAILURE);
+	}
+}
+static int function_size_cmp(const void *a, const void *b)
+{
+	int x = ((const FunctionSize *)a)->instructions;
+	int y = ((const FunctionSize *)b)->instructions;
+	return y - x;
+}
+
+static int function_size_loc_cmp(const void *a, const void *b)
+{
+	SourceLocId x = ((const FunctionSize *)a)->decl->loc;
+	SourceLocId y = ((const FunctionSize *)b)->decl->loc;
+	return x < y ? -1 : (x > y ? 1 : 0); // NOLINT
+}
+
+static int analysis_time_cmp(const void *a, const void *b)
+{
+	uintptr_t x = (uintptr_t)((const FunctionAnalysisTime *)a)->decl;
+	uintptr_t y = (uintptr_t)((const FunctionAnalysisTime *)b)->decl;
+	return x < y ? -1 : (x > y ? 1 : 0); // NOLINT
+}
+
+static double module_timing_total(const StatsEntry *entry)
+{
+	return entry->analysis_time + entry->ir_gen_time + entry->codegen_time;
+}
+
+static int module_timing_cmp(const void *a, const void *b)
+{
+	double x = module_timing_total(*(const StatsEntry **)a);
+	double y = module_timing_total(*(const StatsEntry **)b);
+	return x < y ? 1 : (x > y ? -1 : 0); // NOLINT
+}
+
+static int module_size_cmp(const void *a, const void *b)
+{
+	int64_t x = (*(const StatsEntry **)a)->instructions;
+	int64_t y = (*(const StatsEntry **)b)->instructions;
+	return x < y ? 1 : (x > y ? -1 : 0); // NOLINT
+}
+
+static void scratch_buffer_append_without_suffix(const char *name, const char *suffix)
+{
+	size_t len = strlen(name);
+	size_t suffix_len = suffix ? strlen(suffix) : 0;
+	if (suffix_len && len > suffix_len && !strcmp(name + len - suffix_len, suffix))
+	{
+		scratch_buffer_append_len(name, len - suffix_len);
+		return;
+	}
+	scratch_buffer_append(name);
+}
+
+static const char *function_stats_name(Decl *decl, bool strip_generic_suffix)
+{
+	const char *suffix = strip_generic_suffix && decl->is_templated ? declptr(decl->instance_id)->instance_decl.name_suffix : NULL;
+	scratch_buffer_clear();
+	TypeInfo *parent = decl_find_target_if_method(decl);
+	if (parent)
+	{
+		scratch_buffer_append_without_suffix(parent->type->name, suffix);
+		scratch_buffer_append_char('.');
+	}
+	else
+	{
+		scratch_buffer_append(decl->unit->module->short_path);
+		scratch_buffer_append("::");
+	}
+	scratch_buffer_append_without_suffix(decl_safe_name(decl), suffix);
+	return scratch_buffer_to_string();
+}
+
+// Attach the time spent analysing each function body, summed if a body was analysed more than once.
+static void function_sizes_add_analysis_time(void)
+{
+	FunctionAnalysisTime *times = compiler.stats.function_analysis_times;
+	int time_count = vec_size(times);
+	if (!time_count) return;
+	qsort(times, time_count, sizeof(FunctionAnalysisTime), &analysis_time_cmp);
+	int merged = 0;
+	for (int i = 0; i < time_count; i++)
+	{
+		if (merged && times[merged - 1].decl == times[i].decl)
+		{
+			times[merged - 1].time += times[i].time;
+			continue;
+		}
+		times[merged++] = times[i];
+	}
+	FOREACH_IDX(i, FunctionSize, size, function_sizes)
+	{
+		FunctionAnalysisTime key = { .decl = size.decl }; // NOLINT
+		FunctionAnalysisTime *found = bsearch(&key, times, merged, sizeof(FunctionAnalysisTime), &analysis_time_cmp);
+		if (found) function_sizes[i].analysis_time = found->time;
+	}
+}
+
+static void function_list_add(StatsList *list, FunctionSize *size, bool in_top, bool strip_generic_suffix)
+{
+	StatsEntry entry = {
+		.instructions = size->instructions,
+		.instances = size->instances,
+		.analysis_time = size->analysis_time,
+		.ir_gen_time = size->ir_gen_time };
+	if (in_top) entry.name = str_dup(function_stats_name(size->decl, strip_generic_suffix));
+	stats_list_add(list, entry, in_top);
+}
+
+// Add the cost of a generic function to its generic in the list of generics.
+static void generic_list_add_cost(FunctionSize *size)
+{
+	StatsList *list = &compiler.stats.generic_list;
+	int id = declptr(size->decl->instance_id)->instance_decl.id;
+	StatsEntry *entry = &list->other;
+	FOREACH_IDX(i, StatsEntry, top, list->top)
+	{
+		if (top.id == id) entry = &list->top[i]; // NOLINT
+	}
+	StatsEntry *entries[2] = { entry, &list->total };
+	for (int j = 0; j < 2; j++)
+	{
+		entries[j]->instructions += size->instructions;
+		entries[j]->analysis_time += size->analysis_time;
+		entries[j]->ir_gen_time += size->ir_gen_time;
+	}
+}
+
+// Decls are freed before codegen, so the lists are turned into named entries here.
+static void llvm_collect_function_stats(void)
+{
+	int count = vec_size(function_sizes);
+	if (!count) return;
+	function_sizes_add_analysis_time();
+
+	// Generic functions: all instances of the same template share the template's location.
+	FunctionSize *generics = NULL;
+	FOREACH(FunctionSize, size, function_sizes)
+	{
+		if (!size.decl->is_templated) continue;
+		vec_add(generics, size);
+		generic_list_add_cost(&size);
+	}
+	int generic_count = vec_size(generics);
+	if (generic_count)
+	{
+		qsort(generics, generic_count, sizeof(FunctionSize), &function_size_loc_cmp);
+		int merged = 0;
+		for (int i = 0; i < generic_count; i++)
+		{
+			FunctionSize *last = merged ? &generics[merged - 1] : NULL;
+			if (last && last->decl->loc == generics[i].decl->loc)
+			{
+				last->instructions += generics[i].instructions;
+				last->analysis_time += generics[i].analysis_time;
+				last->ir_gen_time += generics[i].ir_gen_time;
+				last->instances++;
+				continue;
+			}
+			generics[merged++] = generics[i];
+		}
+		qsort(generics, merged, sizeof(FunctionSize), &function_size_cmp);
+		for (int i = 0; i < merged; i++)
+		{
+			function_list_add(&compiler.stats.generic_function_list, &generics[i], i < 20, true);
+		}
+	}
+
+	qsort(function_sizes, count, sizeof(FunctionSize), &function_size_cmp);
+	for (int i = 0; i < count; i++)
+	{
+		function_list_add(&compiler.stats.function_list, &function_sizes[i], i < 20, false);
+	}
+}
+
+// Called after codegen, when each module has its codegen time.
+void llvm_collect_module_times(void)
+{
+	int count = vec_size(module_timings);
+	FOREACH(StatsEntry *, timing, module_timings)
+	{
+		if (timing->origin != STATS_ORIGIN_NONE) compiler.stats.origins[timing->origin].codegen_time += timing->codegen_time;
+	}
+	if (!count) return;
+	qsort(module_timings, count, sizeof(StatsEntry *), &module_size_cmp);
+	int sizes = 0;
+	FOREACH(StatsEntry *, sized, module_timings)
+	{
+		if (sized->instructions) stats_list_add(&compiler.stats.module_size_list, *sized, sizes++ < 20);
+	}
+	qsort(module_timings, count, sizeof(StatsEntry *), &module_timing_cmp);
+	FOREACH_IDX(i, StatsEntry *, timed, module_timings)
+	{
+		stats_list_add(&compiler.stats.module_time_list, *timed, i < 20);
+	}
+}
+
+static bool llvm_should_emit_panic_module(void)
+{
+	return vec_size(compiler.context.panic_variants) > 0;
+}
+
+void **llvm_gen(Module** modules, int module_count)
 {
 	if (!module_count) return NULL;
 	GenContext **gen_contexts = NULL;
@@ -1576,44 +2188,106 @@ void **llvm_gen(Module** modules, unsigned module_count)
 		LLVMContextRef context = LLVMContextCreate();
 		for (int i = 0; i < module_count; i++)
 		{
-			GenContext *result = llvm_gen_module(modules[i], context);
+			GenContext *result = llvm_gen_module_with_stats(modules[i], context, 0, 1);
 			if (!result) continue;
 			vec_add(gen_contexts, result);
 		}
 		if (!gen_contexts) return NULL;
-		GenContext *first = gen_contexts[0];
-		if (compiler.build.benchmarking)
+		if (compiler.build.build_benchmark)
 		{
-			vec_add(gen_contexts, llvm_gen_benchmarks(modules, module_count, context));
+			BenchTime start = benchstart();
+			GenContext *generated = llvm_gen_benchmarks(modules, module_count, context);
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
 		}
-		if (compiler.build.testing)
+		if (compiler.build.build_test)
 		{
-			vec_add(gen_contexts, llvm_gen_tests(modules, module_count, context));
+			BenchTime start = benchstart();
+			GenContext *generated = llvm_gen_tests(modules, module_count, context);
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
 		}
-		unsigned count = vec_size(gen_contexts);
-		for (unsigned i = 1; i < count; i++)
+		if (llvm_should_emit_panic_module())
 		{
-			GenContext *other = gen_contexts[i];
-			LLVMLinkModules2(first->module, other->module);
-			gencontext_destroy(other);
+			BenchTime start = benchstart();
+			GenContext *generated = llvm_gen_panic_functions(context);
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
+		}
+		int count = vec_size(gen_contexts);
+		while (count > 1)
+		{
+			int new_count = 0;
+			for (int i = 0; i < count; i += 2)
+			{
+				if (i + 1 < count)
+				{
+					GenContext *dst = gen_contexts[i];
+					GenContext *src = gen_contexts[i + 1];
+					LLVMLinkModules2(dst->module, src->module);
+					gencontext_destroy(src);
+					gen_contexts[new_count++] = dst;
+				}
+				else
+				{
+					gen_contexts[new_count++] = gen_contexts[i];
+				}
+			}
+			count = new_count;
 		}
 		vec_resize(gen_contexts, 1);
+		if (compiler.build.collect_stats)
+		{
+			// Codegen is a single task for the linked module.
+			gen_contexts[0]->timing = module_timing_new("(single module codegen)", STATS_ORIGIN_NONE);
+			if (compiler.build.collect_stats_lists) llvm_collect_function_stats();
+		}
 		return (void**)gen_contexts;
 	}
-	for (unsigned i = 0; i < module_count; i++)
+	int64_t *split_costs = NULL;
+	int64_t split_share = llvm_split_calculate_module_shares(modules, module_count, &split_costs);
+	Decl **temp_dir = NULL;
+	for (int i = 0; i < module_count; i++)
 	{
-		GenContext *result = llvm_gen_module(modules[i], NULL);
-		if (!result) continue;
-		vec_add(gen_contexts, result);
+		int part_count = split_share ? llvm_split_module(modules[i], split_costs[i], split_share, &temp_dir) : 1;
+		if (part_count > 1)
+		{
+			compiler.stats.split_modules++;
+			compiler.stats.split_parts += part_count;
+		}
+		for (int part = 0; part < part_count; part++)
+		{
+			GenContext *result = llvm_gen_module_with_stats(modules[i], NULL, part, part_count);
+			if (!result) continue;
+			vec_add(gen_contexts, result);
+		}
 	}
-	if (compiler.build.benchmarking)
+	if (compiler.build.build_benchmark)
 	{
-		vec_add(gen_contexts, llvm_gen_benchmarks(modules, module_count, NULL));
+		BenchTime start = benchstart();
+			GenContext *generated = llvm_gen_benchmarks(modules, module_count, NULL);
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
 	}
-	if (compiler.build.testing)
+	if (compiler.build.build_test)
 	{
-		vec_add(gen_contexts, llvm_gen_tests(modules, module_count, NULL));
+		BenchTime start = benchstart();
+			GenContext *generated = llvm_gen_tests(modules, module_count, NULL);
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
 	}
+	if (llvm_should_emit_panic_module())
+	{
+		BenchTime start = benchstart();
+		GenContext *real_module = llvm_find_panic_module(gen_contexts);
+		GenContext *generated = llvm_gen_panic_functions(real_module ? real_module->context : NULL);
+		if (real_module)
+		{
+			llvm_merge_panic_module(real_module, generated);
+		}
+		else
+		{
+			vec_add(gen_contexts, llvm_stats_add_context(generated, STATS_ORIGIN_GENERATED, benchmark(start)));
+		}
+	}
+	int contexts_count = vec_size(gen_contexts);
+	qsort(gen_contexts, contexts_count, sizeof(void*), &gen_context_cmp);
+	if (compiler.build.collect_stats_lists) llvm_collect_function_stats();
 	return (void**)gen_contexts;
 }
 
@@ -1624,11 +2298,13 @@ LLVMMetadataRef llvm_get_debug_file(GenContext *c, FileId file_id)
 		if (file.file_id == file_id) return file.debug_file; // NOLINT
 	}
 	File *f = source_file_by_id(file_id);
+	const char *dir = f->dir_path;
+	if (!dir[0]) dir = compiler.base_dir;
 	LLVMMetadataRef file = LLVMDIBuilderCreateFile(c->debug.builder,
 												   f->name,
 												   strlen(f->name),
-												   f->dir_path,
-												   strlen(f->dir_path));
+												   dir,
+												   strlen(dir));
 	DebugFile debug_file = { .file_id = file_id, .debug_file = file };
 	vec_add(c->debug.debug_files, debug_file);
 	return file;
@@ -1636,7 +2312,7 @@ LLVMMetadataRef llvm_get_debug_file(GenContext *c, FileId file_id)
 
 
 
-static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context)
+static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context, int code_split_part, int code_split_total_count)
 {
 	if (!vec_size(module->units)) return NULL;
 	if (compiler.build.emit_stdlib == EMIT_STDLIB_OFF && module_is_stdlib(module)) return NULL;
@@ -1645,10 +2321,8 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 
 	bool has_elements = false;
 	GenContext *gen_context = cmalloc(sizeof(GenContext));
-	gencontext_init(gen_context, module, shared_context);
+	gencontext_init(gen_context, module, shared_context, code_split_part, code_split_total_count);
 	gencontext_begin_module(gen_context);
-
-	bool only_used = strip_unused();
 
 	FOREACH(CompilationUnit *, unit, module->units)
 	{
@@ -1658,33 +2332,32 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 
 		FOREACH(Decl *, method, unit->methods)
 		{
-			if (only_used && !method->is_live) continue;
+			if (!method->is_live || !llvm_decl_part_matches(gen_context, method)) continue;
 			llvm_emit_function_decl(gen_context, method);
 		}
 
 		FOREACH(Decl *, type_decl, unit->types)
 		{
-			if (only_used && !type_decl->is_live) continue;
+			if (!type_decl->is_live || code_split_part) continue;
 			llvm_emit_type_decls(gen_context, type_decl);
 		}
 
 		FOREACH(Decl *, enum_decl, unit->enums)
 		{
-			if (only_used && !enum_decl->is_live) continue;
+			if (!enum_decl->is_live || code_split_part) continue;
 			llvm_emit_type_decls(gen_context, enum_decl);
 		}
 
 		FOREACH(Decl *, func, unit->functions)
 		{
-			if (only_used && !func->is_live) continue;
-			if (func->func_decl.attr_test)
+			if (!func->is_live || !llvm_decl_part_matches(gen_context, func)) continue;
+			if (decl_skip_benchtest_function(func)) continue;
+			if (func->func_decl.attr_test && compiler.build.build_test)
 			{
-				if (!compiler.build.testing) continue;
 				vec_add(module->tests, func);
 			}
-			if (func->func_decl.attr_benchmark)
+			if (func->func_decl.attr_benchmark && compiler.build.build_benchmark)
 			{
-				if (!compiler.build.benchmarking) continue;
 				vec_add(module->benchmarks, func);
 			}
 			llvm_emit_function_decl(gen_context, func);
@@ -1693,12 +2366,12 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 
 		FOREACH(Decl *, func, unit->lambdas)
 		{
-			if (only_used && !func->is_live) continue;
+			if (!func->is_live || !llvm_decl_part_matches(gen_context, func)) continue;
 			has_elements = true;
 			llvm_emit_function_decl(gen_context, func);
 		}
 
-		if (unit->main_function && unit->main_function->is_synthetic)
+		if (unit->main_function && unit->main_function->is_synthetic && llvm_decl_part_matches(gen_context, unit->main_function))
 		{
 			has_elements = true;
 			llvm_emit_function_decl(gen_context, unit->main_function);
@@ -1713,40 +2386,42 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 				.debug_file = unit->llvm.debug_file,
 				.file_id = unit->file->file_id };
 
-		FOREACH(Decl *, var, unit->vars)
+		if (!code_split_part)
 		{
-			if (only_used && !var->is_live) continue;
-			has_elements = true;
-			llvm_get_ref(gen_context, var);
+			FOREACH(Decl *, var, unit->vars)
+			{
+				if (!var->is_live) continue;
+				has_elements = true;
+				llvm_get_ref(gen_context, var);
+			}
+
+			FOREACH(Decl *, var, unit->vars)
+			{
+				if (!var->is_live) continue;
+				has_elements = true;
+				llvm_emit_global_variable_init(gen_context, var);
+			}
 		}
 
-		FOREACH(Decl *, var, unit->vars)
+		FOREACH(Decl *, func, unit->functions)
 		{
-			if (only_used && !var->is_live) continue;
-			has_elements = true;
-			llvm_emit_global_variable_init(gen_context, var);
-		}
-
-		FOREACH(Decl *, decl, unit->functions)
-		{
-			if (decl->func_decl.attr_test && !compiler.build.testing) continue;
-			if (decl->func_decl.attr_benchmark && !compiler.build.benchmarking) continue;
-			if (only_used && !decl->is_live) continue;
-			if (decl->func_decl.body)
+			if (decl_skip_benchtest_function(func)) continue;
+			if (!func->is_live || !llvm_decl_part_matches(gen_context, func)) continue;
+			if (func->func_decl.body)
 			{
 				has_elements = true;
-				llvm_emit_function_body(gen_context, decl);
+				llvm_emit_function_body(gen_context, func);
 			}
 		}
 
 		FOREACH(Decl *, func, unit->lambdas)
 		{
-			if (only_used && !func->is_live) continue;
+			if (!func->is_live || !llvm_decl_part_matches(gen_context, func)) continue;
 			has_elements = true;
 			llvm_emit_function_body(gen_context, func);
 		}
 
-		if (unit->main_function && unit->main_function->is_synthetic)
+		if (unit->main_function && unit->main_function->is_synthetic && llvm_decl_part_matches(gen_context, unit->main_function))
 		{
 			has_elements = true;
 			llvm_emit_function_body(gen_context, unit->main_function);
@@ -1754,7 +2429,7 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 
 		FOREACH(Decl *, decl, unit->methods)
 		{
-			if (only_used && !decl->is_live) continue;
+			if (!decl->is_live || !llvm_decl_part_matches(gen_context, decl)) continue;
 			if (!decl->func_decl.body) continue;
 			has_elements = true;
 			llvm_emit_function_body(gen_context, decl);
@@ -1768,21 +2443,13 @@ static GenContext *llvm_gen_module(Module *module, LLVMContextRef shared_context
 
 	llvm_emit_constructors_and_destructors(gen_context);
 
-	if (llvm_use_debug(gen_context))
-	{
-		LLVMDIBuilderFinalize(gen_context->debug.builder);
-		LLVMDisposeDIBuilder(gen_context->debug.builder);
-	}
-
-	// If it's in test or benchmark, then we want to serialize the IR before it is optimized.
-	if (compiler.build.test_output || compiler.build.benchmark_output)
-	{
-		gencontext_print_llvm_ir(gen_context);
-		gencontext_verify_ir(gen_context);
-	}
+	llvm_finish_module(gen_context);
 	if (!has_elements) return NULL;
+	gen_context->module_size = LLVMGetModuleInstructionCount(gen_context->module);
 	return gen_context;
 }
+
+
 
 void llvm_attribute_add_int(GenContext *c, LLVMValueRef value_to_add_attribute_to, unsigned attribute, uint64_t val, int index)
 {
@@ -1829,7 +2496,7 @@ void llvm_attribute_add_string(GenContext *c, LLVMValueRef value_to_add_attribut
 
 BitSize llvm_bitsize(GenContext *c, LLVMTypeRef type)
 {
-	return LLVMSizeOfTypeInBits(c->target_data, type);
+	return (BitSize)LLVMSizeOfTypeInBits(c->target_data, type);
 }
 TypeSize llvm_abi_size(GenContext *c, LLVMTypeRef type)
 {
@@ -1841,14 +2508,10 @@ AlignSize llvm_abi_alignment(GenContext *c, LLVMTypeRef type)
 	return (AlignSize)LLVMABIAlignmentOfType(c->target_data, type);
 }
 
-LLVMValueRef llvm_emit_memcpy(GenContext *c, LLVMValueRef dest, unsigned dest_align, LLVMValueRef source, unsigned src_align, uint64_t len)
+LLVMValueRef llvm_emit_memcpy(GenContext *c, LLVMValueRef dest, int dest_align, LLVMValueRef source, int src_align, uint64_t len)
 {
 	ASSERT(dest_align && src_align);
-	if (len <= UINT32_MAX)
-	{
-		return LLVMBuildMemCpy(c->builder, dest, dest_align, source, src_align, llvm_const_int(c, type_uint, len));
-	}
-	return LLVMBuildMemCpy(c->builder, dest, dest_align, source, src_align, llvm_const_int(c, type_ulong, len));
+	return LLVMBuildMemCpy(c->builder, dest, dest_align, source, src_align, LLVMConstInt(c->size_type, len, false));
 }
 
 TypeSize llvm_store_size(GenContext *c, LLVMTypeRef type)

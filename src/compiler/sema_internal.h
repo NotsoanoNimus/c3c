@@ -28,7 +28,9 @@
 #define SCOPE_START(span__) SCOPE_START_WITH_FLAGS(SCOPE_NONE, span__)
 #define SCOPE_START_WITH_FLAGS(flags, span__) do { DynamicScope old_scope = context->active_scope; context_change_scope_with_flags(context, flags, span__);
 #define SCOPE_START_WITH_LABEL(label, span__) do { DynamicScope old_scope = context->active_scope; context_change_scope_for_label(context, label, span__);
-#define SCOPE_END ASSERT(context->active_scope.defer_last == context->active_scope.defer_start); context->active_scope = old_scope; } while(0)
+#define SCOPE_END ASSERT(context->active_scope.defer_last == context->active_scope.defer_start); success = success && sema_scope_check_locals(context, old_scope); context->active_scope = old_scope; } while(0)
+#define SCOPE_END_CHECK ASSERT(context->active_scope.defer_last == context->active_scope.defer_start); if (!sema_scope_check_locals(context, old_scope)) return false; context->active_scope = old_scope; } while(0)
+#define SCOPE_END_UNCHECKED ASSERT(context->active_scope.defer_last == context->active_scope.defer_start); context->active_scope = old_scope; } while(0)
 #define SCOPE_POP_ERROR() ((bool)(context->active_scope = old_scope, false))
 #define SCOPE_ERROR_END_OUTER() do { context->active_scope = stored_scope; } while(0)
 #define PUSH_Y(ast, X) JumpTarget _old_##X = context->X##_jump; context->X##_jump = (JumpTarget) { ast, context->active_scope.defer_last }
@@ -44,6 +46,14 @@
 #define CHECK_ON_DEFINED(ref__) do { if (!ref__) break; *ref__ = true; return false; } while(0)
 #define SET_JUMP_END(context__, node__) do { (context__)->active_scope.end_jump = (EndJump) { true, (node__)->loc }; } while(0)
 
+typedef enum
+{
+	EVAL_PLAIN,
+	EVAL_RVALUE,
+	EVAL_ADDR,
+	EVAL_ASSIGN,
+} EvalType;
+
 Decl **global_context_acquire_locals_list(void);
 void generic_context_release_locals_list(Decl **);
 const char *context_filename(SemaContext *context);
@@ -55,29 +65,34 @@ void context_change_scope_for_label(SemaContext *context, DeclId label_id, Sourc
 void context_change_scope_with_flags(SemaContext *context, ScopeFlags flags, SourceLocId loc);
 SemaContext *context_transform_for_eval(SemaContext *context, SemaContext *temp_context, CompilationUnit *eval_unit);
 
-TokenType sema_splitpathref(const char *string, ArraySize len, Path **path_ref, const char **ident_ref);
+TokenType sema_splitpathref(const char *string, ArrayIndex len, Path **path_ref, const char **ident_ref);
+TypeInfo *sema_type_info_from_string(SemaContext *context, Expr *expr, bool report_missing);
 void sema_print_inline(SemaContext *context, SourceLocId original);
 void sema_error_at(SemaContext *context, SourceLocId loc, const char *message, ...);
 bool sema_warn_at(SemaContext *context, SourceLocId loc, WarningLevel level, const char *message, ...);
 
 void sema_context_init(SemaContext *context, CompilationUnit *unit);
 void sema_context_destroy(SemaContext *context);
-unsigned sema_context_push_ct_stack(SemaContext *context);
-void sema_context_pop_ct_stack(SemaContext *context, unsigned old_state);
+int sema_context_push_ct_stack(SemaContext *context);
+void sema_context_pop_ct_stack(SemaContext *context, int old_state);
+bool sema_scope_check_locals(SemaContext *context, DynamicScope old_scope);
 
-bool sema_analyse_function_body(SemaContext *context, Decl *func, unsigned macro_depth_start);
-bool sema_analyse_contracts(SemaContext *context, Decl *contracts, Expr **requires, Expr **ensures, AstId **asserts, SourceLocId call_loc, bool *has_ensures);
+bool sema_analyse_function_body(SemaContext *context, Decl *func, int macro_depth_start);
+bool sema_analyse_contracts(SemaContext *context, Decl *contracts, Expr **requires, Expr **ensures, AstId **asserts, SourceLocId call_loc, bool *has_ensures, SourceLocId *arg_loc_map);
 void sema_append_contract_asserts(AstId assert_first, Ast* compound_stmt);
 
 Decl *sema_create_runner_main(SemaContext *context, Decl *decl);
 
 void sema_analyse_pass_module_hierarchy(Module *module);
+void sema_analyse_pass_remove_feat_conditionals(Module *module);
 void sema_analysis_pass_process_imports(Module *module);
 void sema_analysis_pass_register_global_declarations(Module *module);
 void sema_analysis_pass_process_includes(Module *module);
-void sema_analysis_pass_register_conditional_units(Module *module);
-void sema_analysis_pass_register_conditional_declarations(Module *module);
-void sema_analysis_pass_process_methods(Module *module, bool process_generic);
+void sema_analysis_pass_register_conditional_units_and_decls(Module *module);
+
+void sema_analysis_pass_process_methods(Module *module);
+void sema_analysis_pass_process_method_specialization(void);
+void sema_analysis_pass_process_late_generics(void);
 void sema_analysis_pass_decls(Module *module);
 void sema_analysis_pass_ct_assert(Module *module);
 void sema_analysis_pass_ct_echo(Module *module);
@@ -87,14 +102,14 @@ void sema_analysis_pass_interface_and_weak_sym(Module *module);
 void sema_analysis_pass_lambda(Module *module);
 void sema_analyze_stage(Module *module, AnalysisStage stage);
 void sema_trace_liveness(void);
+void sema_static_analysis(void);
 
 Expr *sema_expr_resolve_access_child(SemaContext *context, Expr *child, bool *missing, bool *was_reflect);
 
 bool sema_analyse_expr_lvalue(SemaContext *context, Expr *expr, bool *failed_ref);
 
-bool sema_analyse_expr(SemaContext *context, Expr *expr);
+bool sema_analyse_expr(SemaContext *context, Expr *expr, EvalType eval);
 Expr *expr_access_inline_member(Expr *parent, Decl *parent_decl);
-void expr_set_to_ref(Expr *expr);
 bool sema_analyse_ct_expr(SemaContext *context, Expr *expr);
 Decl *sema_find_typed_operator(SemaContext *context, OperatorOverload operator_overload, SourceLocId loc, Expr *lhs, Expr *rhs, bool *reverse);
 OverloadMatch sema_find_typed_operator_type(SemaContext *context, OperatorOverload operator_overload, OverloadType overload_type, Type *lhs_type, Type *rhs_type, Expr *rhs, Decl **candidate_ref, OverloadMatch last_match, Decl **ambiguous_ref);
@@ -102,20 +117,22 @@ BoolErr sema_type_has_equality_overload(SemaContext *context, Type *type);
 BoolErr sema_type_can_check_equality_with_overload(SemaContext *context, Type *type);
 BoolErr sema_type_has_compare_overload(SemaContext *context, CanonicalType *type);
 BoolErr sema_type_can_order_with_overload(SemaContext *context, Type *type);
+bool sema_type_has_subscript_overloads(Type *type);
 Decl *sema_find_untyped_operator(Type *type, OperatorOverload operator_overload, Decl *skipped);
 bool sema_insert_method_call(SemaContext *context, Expr *method_call, Decl *method_decl, Expr *parent, Expr **arguments, bool reverse_overload);
 bool sema_expr_analyse_builtin_call(SemaContext *context, Expr *expr);
 void sema_add_methods_to_decl_stack(SemaContext *context, Decl *decl);
 
 bool sema_expr_analyse_macro_call(SemaContext *context, Expr *call_expr, Expr *struct_var, Decl *decl, bool call_var_optional, bool *no_match_ref);
-Expr *sema_expr_analyse_ct_arg_index(SemaContext *context, SubscriptIndex *range);
+Expr *sema_expr_analyse_ct_arg_index(SemaContext *context, SubscriptIndex *range, bool *no_match_ref);
+bool sema_check_array_index(SemaContext *context, Expr *index, bool is_len);
 
 Expr *sema_ct_eval_expr(SemaContext *context, CtEvalKind eval_kind, Expr *inner, bool report_missing, bool *was_reflect);
 Expr *sema_resolve_string_ident(SemaContext *context, Expr *inner, bool report_missing);
 bool sema_analyse_asm(SemaContext *context, AsmInlineBlock *block, Ast *asm_stmt);
-bool sema_expr_analyse_sprintf(SemaContext *context, Expr *expr, Expr *format_string, Expr **args, unsigned num_args);
-bool sema_check_swizzle_string(SemaContext *context, Expr *expr, const char *kw, unsigned len, unsigned vec_len, bool *is_overlapping_ref, int *index_ref);
-bool sema_kw_is_swizzle(const char *kw, unsigned len);
+bool sema_expr_analyse_sprintf(SemaContext *context, Expr *expr, Expr *format_string, Expr **args, int num_args);
+bool sema_check_swizzle_string(SemaContext *context, Expr *expr, const char *kw, int len, int vec_len, bool *is_overlapping_ref, int *index_ref);
+bool sema_kw_is_swizzle(const char *kw, int len);
 bool sema_bit_assignment_check(SemaContext *context, Expr *right, Decl *member, bool *failed_ref);
 CondResult sema_check_comp_time_bool(SemaContext *context, Expr *expr);
 
@@ -144,7 +161,8 @@ bool sema_analyse_attributes(SemaContext *context, Decl *decl, Attr **attrs, Att
 void unit_register_optional_global_decl(CompilationUnit *unit, Decl *decl);
 bool analyse_func_body(SemaContext *context, Decl *decl);
 bool sema_check_interfaces(SemaContext *context, Decl *decl);
-bool sema_analyse_optional_returns(SemaContext *context, Decl *contract);
+bool sema_analyse_optional_returns(SemaContext *context, Decl *contracts);
+bool sema_check_return_matches_opt_returns(SemaContext *context, Expr *ret_expr);
 
 INLINE bool sema_analyse_stmt_chain(SemaContext *context, Ast *statement)
 {
@@ -173,11 +191,11 @@ INLINE bool sema_analyse_func_macro(SemaContext *context, Decl *decl, AttributeD
 	return true;
 }
 
-INLINE bool sema_check_left_right_const(SemaContext *context, Expr *left, Expr *right)
+INLINE bool sema_check_left_right_const(SemaContext *context, Expr *left, Expr *right, bool *failed_ref)
 {
-	if (!sema_cast_const(left)) RETURN_SEMA_ERROR(left, "Expected this to evaluate to a constant value.");
-	if (!sema_cast_const(right)) RETURN_SEMA_ERROR(right, "Expected this to evaluate to a constant value.");
-	return true;
+	if (sema_cast_const(left) && sema_cast_const(right)) return true;
+	CHECK_ON_DEFINED(failed_ref);
+	RETURN_SEMA_ERROR(sema_cast_const(left) ? right : left, "Expected this to evaluate to a constant value.");
 }
 
 INLINE bool sema_set_alignment(SemaContext *context, Type *type, AlignSize *result, bool is_alloca)
@@ -263,15 +281,20 @@ static inline IndexDiff range_const_len(Range *range)
 	Expr *start = exprptr(range->start);
 	Expr *end = exprptrzero(range->end);
 	if (!end || !expr_is_const_int(end)) return -1;
-	if (!int_fits(end->const_expr.ixx, TYPE_I32)) return -1;
+	if (!int_fits(end->const_expr.ixx, type_sz->canonical->type_kind)) return -1;
 	IndexDiff end_val = (IndexDiff)int_to_i64(end->const_expr.ixx);
 	if (range->is_len) return end_val;
 	if (!expr_is_const_int(start)) return -1;
-	if (!int_fits(start->const_expr.ixx, TYPE_I32)) return -1;
+	if (!int_fits(start->const_expr.ixx, type_sz->canonical->type_kind)) return -1;
 	IndexDiff start_val = (IndexDiff)int_to_i64(start->const_expr.ixx);
 	if (range->start_from_end && range->end_from_end) return start_val - end_val + 1;
 	if (range->start_from_end != range->end_from_end) return -1;
 	return end_val - start_val + 1;
+}
+
+INLINE ArrayIndex max_array_index(void)
+{
+	return type_sz->canonical == type_long ? INT64_MAX : INT32_MAX;
 }
 
 static inline StorageType sema_resolve_storage_type(SemaContext *context, Type *type)
@@ -311,7 +334,7 @@ static inline StorageType sema_resolve_storage_type(SemaContext *context, Type *
 
 static inline TypeProperty type_property_by_name(const char *name)
 {
-	for (unsigned i = 0; i < NUMBER_OF_TYPE_PROPERTIES; i++)
+	for (int i = 0; i < NUMBER_OF_TYPE_PROPERTIES; i++)
 	{
 		if (type_property_list[i] == name) return (TypeProperty)i;
 	}

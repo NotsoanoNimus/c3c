@@ -71,7 +71,7 @@ fn void simple()
 	foreach (i, v : keccak_test::SIMPLE_VECTORS)
 	{
 		$foreach $i, $sz : keccak::SECURITY_LEVELS:
-			test::@check(keccak::hash($sz, 100, v[..])[:$sz/8] == expected[i][$i][..]);
+			test::@check(keccak::hash($sz, 100, v[..])[:$sz / 8] == expected[i][$i][..]);
 		$endforeach
 	}
 }
@@ -115,7 +115,7 @@ fn void interval()
 	for (sz i = 1, sz j = 0; i <= 257; i += 64, ++j)
 	{
 		$foreach $i, $sz : keccak::SECURITY_LEVELS:
-			test::@check(keccak::hash($sz, 100, x[:i])[:$sz/8] == expected[j][$i]);
+			test::@check(keccak::hash($sz, 100, x[:i])[:$sz / 8] == expected[j][$i]);
 		$endforeach
 	}
 }
@@ -143,7 +143,7 @@ fn void streamed()
 	$endforeach
 }
 
-fn void large() @if ($feature(SLOW_TESTS))
+fn void large() @feat(SLOW_TESTS)
 {
 	static String[] expected = {
 		x"19f9167be2a04c43abd0ed554788101b9c339031acc8e1468531303f",

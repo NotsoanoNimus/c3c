@@ -1,5 +1,5 @@
 
-INLINE LLVMValueRef llvm_emit_insert_value(GenContext *c, LLVMValueRef agg, LLVMValueRef new_value, ArraySize index) // NOLINT
+INLINE LLVMValueRef llvm_emit_insert_value(GenContext *c, LLVMValueRef agg, LLVMValueRef new_value, ArrayIndex index) // NOLINT
 {
 	if (LLVMGetTypeKind(LLVMTypeOf(agg)) == LLVMVectorTypeKind)
 	{
@@ -69,15 +69,15 @@ INLINE void llvm_value_ext_trunc(GenContext *c, BEValue *value, Type *type)
 	{
 		if (type_is_signed(from_type))
 		{
-			value->value = LLVMBuildSExt(c->builder, value->value, current_type, "sext");
+			llvm_value_set_raw(value, LLVMBuildSExt(c->builder, llvm_value_raw(*value), current_type, "sext"));
 			value->type = type;
 			return;
 		}
-		value->value = LLVMBuildZExt(c->builder, value->value, current_type, "zext");
+		llvm_value_set_raw(value, LLVMBuildZExt(c->builder, llvm_value_raw(*value), current_type, "zext"));
 		value->type = type;
 		return;
 	}
-	value->value = LLVMBuildTrunc(c->builder, value->value, current_type, "trunc");
+	llvm_value_set_raw(value, LLVMBuildTrunc(c->builder, llvm_value_raw(*value), current_type, "trunc"));
 	value->type = type;
 }
 
@@ -92,7 +92,7 @@ INLINE LLVMValueRef llvm_store_decl(GenContext *c, Decl *decl, BEValue *value)
 INLINE LLVMValueRef llvm_store_raw(GenContext *c, BEValue *destination, LLVMValueRef raw_value)
 {
 	ASSERT(llvm_value_is_addr(destination));
-	return llvm_store_to_ptr_raw_aligned(c, destination->value, raw_value, destination->alignment);
+	return llvm_store_to_ptr_raw_aligned(c, llvm_value_raw(*destination), raw_value, destination->alignment);
 }
 
 
@@ -152,7 +152,7 @@ INLINE LLVMValueRef llvm_emit_trunc_bool(GenContext *c, LLVMValueRef value)
 	return LLVMBuildTrunc(c->builder, value, c->bool_type, "");
 }
 
-INLINE LLVMValueRef llvm_emit_extract_value(GenContext *c, LLVMValueRef agg, unsigned index)
+INLINE LLVMValueRef llvm_emit_extract_value(GenContext *c, LLVMValueRef agg, int index)
 {
 	LLVMTypeRef type = LLVMTypeOf(agg);
 	switch (LLVMGetTypeKind(type))
@@ -161,15 +161,25 @@ INLINE LLVMValueRef llvm_emit_extract_value(GenContext *c, LLVMValueRef agg, uns
 			return LLVMBuildExtractElement(c->builder, agg, LLVMConstInt(c->size_type, index, false), "");
 		case LLVMArrayTypeKind:
 		case LLVMStructTypeKind:
+			while (LLVMIsAInsertValueInst(agg) && LLVMGetNumIndices(agg) == 1)
+			{
+				if (LLVMGetIndices(agg)[0] == (unsigned)index) return LLVMGetOperand(agg, 1);
+				agg = LLVMGetOperand(agg, 0);
+			}
 			return LLVMBuildExtractValue(c->builder, agg, index, "");
 		default:
 			UNREACHABLE;
 	}
 }
 
+INLINE bool llvm_use_debug_variables(GenContext *context)
+{
+	return context->debug.builder && compiler.build.debug_info == DEBUG_INFO_FULL;
+}
+
 INLINE bool llvm_use_accurate_debug_info(GenContext *context)
 {
-	return context->debug.builder && compiler.build.optlevel <= OPTIMIZATION_NONE;
+	return llvm_use_debug_variables(context) && compiler.build.optlevel <= OPTIMIZATION_NONE;
 }
 
 INLINE bool llvm_use_debug(GenContext *context) { return context->debug.builder != NULL; }
@@ -245,7 +255,7 @@ INLINE LLVMValueRef llvm_emit_or_raw(GenContext *c, LLVMValueRef lhs, LLVMValueR
 
 INLINE LLVMValueRef llvm_emit_and(GenContext *c, BEValue *lhs, BEValue *rhs)
 {
-	return llvm_emit_and_raw(c, lhs->value, rhs->value);
+	return llvm_emit_and_raw(c, llvm_value_raw(*lhs), llvm_value_raw(*rhs));
 }
 
 INLINE LLVMValueRef llvm_get_zero(GenContext *c, Type *type)
@@ -312,17 +322,17 @@ INLINE LLVMValueRef llvm_get_unnamed_struct(GenContext *c, LLVMValueRef *vals, b
 	return LLVMConstStructInContext(c->context, vals, vec_size(vals), is_packed);
 }
 
-INLINE LLVMValueRef llvm_get_array(LLVMTypeRef type, LLVMValueRef *vals, unsigned count)
+INLINE LLVMValueRef llvm_get_array(LLVMTypeRef type, LLVMValueRef *vals, int count)
 {
 	return LLVMConstArray(type, vals, count);
 }
 
-INLINE LLVMValueRef llvm_get_struct_named(LLVMTypeRef type, LLVMValueRef *vals, unsigned count)
+INLINE LLVMValueRef llvm_get_struct_named(LLVMTypeRef type, LLVMValueRef *vals, int count)
 {
 	return LLVMConstNamedStruct(type, vals, count);
 }
 
-INLINE LLVMValueRef llvm_get_struct_of_type(GenContext *c, Type *type, LLVMValueRef *vals, unsigned count)
+INLINE LLVMValueRef llvm_get_struct_of_type(GenContext *c, Type *type, LLVMValueRef *vals, int count)
 {
 	return LLVMConstNamedStruct(llvm_get_type(c, type), vals, count);
 }
@@ -342,10 +352,10 @@ INLINE LLVMValueRef llvm_const_integer(GenContext *c, Int128 i, Type *type)
 	}
 }
 
-INLINE LLVMValueRef llvm_const_vec(GenContext *c, LLVMValueRef scalar_val, unsigned len)
+INLINE LLVMValueRef llvm_const_vec(GenContext *c, LLVMValueRef scalar_val, int len)
 {
 	LLVMValueRef val = LLVMGetUndef(LLVMVectorType(LLVMTypeOf(scalar_val), len));
-	for (ArraySize i = 0; i < len; i++)
+	for (ArrayIndex i = 0; i < len; i++)
 	{
 		val = llvm_emit_insert_value(c, val, scalar_val, i);
 	}
@@ -367,7 +377,7 @@ INLINE LLVMValueRef llvm_add_global(GenContext *c, const char *name, Type *type,
 INLINE LLVMValueRef llvm_add_global_raw(GenContext *c, const char *name, LLVMTypeRef type, AlignSize alignment)
 {
 	LLVMValueRef ref = LLVMAddGlobal(c->module, type, name);
-	LLVMSetAlignment(ref, (unsigned)alignment ? alignment : LLVMPreferredAlignmentOfGlobal(c->target_data, ref));
+	LLVMSetAlignment(ref, alignment ? (unsigned)alignment : LLVMPreferredAlignmentOfGlobal(c->target_data, ref));
 	return ref;
 }
 

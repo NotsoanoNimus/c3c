@@ -308,6 +308,11 @@
 			color: var(--hl-text);
 		}
 
+		.kind-attribute {
+			background: var(--hl-comment);
+			color: var(--hl-text);
+		}
+
 		.kind-struct,
 		.kind-union,
 		.kind-bitstruct,
@@ -324,7 +329,7 @@
 
 		.kind-variable,
 		.kind-const,
-		.kind-constdef {
+		.kind-constset {
 			background: var(--hl-const);
 			color: var(--hl-text);
 		}
@@ -336,7 +341,7 @@
 		.c3-typedef,
 		.c3-type_alias,
 		.c3-interface,
-		.c3-faultdef,
+		.c3-fault,
 		.c3-type {
 			color: var(--hl-type);
 		}
@@ -358,13 +363,18 @@
 
 		.c3-variable,
 		.c3-const,
-		.c3-constdef,
+		.c3-constset,
 		.c3-number {
 			color: var(--hl-const);
 		}
 
 		.c3-string {
 			color: var(--hl-str);
+		}
+
+		.attr-list {
+			font-weight: normal;
+			color: var(--fg);
 		}
 
 		.c3-attribute,
@@ -407,6 +417,10 @@
 			background: rgba(210, 168, 255, 0.07);
 		}
 
+		.item-kind-attribute {
+			background: rgba(126, 231, 135, 0.07);
+		}
+
 		.item-kind-struct,
 		.item-kind-union,
 		.item-kind-bitstruct,
@@ -417,7 +431,7 @@
 
 		.item-kind-variable,
 		.item-kind-const,
-		.item-kind-constdef,
+		.item-kind-constset,
 		.item-kind-module {
 			background: var(--var-bg);
 		}
@@ -1034,13 +1048,13 @@
 			color: #ffa657;
 		}
 
-		.group-faultdef .module-group-title {
+		.group-fault .module-group-title {
 			color: #f48771;
 		}
 
 		.group-variable .module-group-title,
 		.group-const .module-group-title,
-		.group-constdef .module-group-title {
+		.group-constset .module-group-title {
 			color: var(--hl-const);
 		}
 
@@ -1285,12 +1299,19 @@
 				// Otherwise refresh the current view
 				const hash = decodeURIComponent(location.hash.slice(1));
 				if (hash) {
-					const target = allDecls.find(d => d.uid === hash);
+					const target = findDecl(hash);
 					if (target) renderDetails(target, true);
 				} else {
 					renderModuleOverview();
 				}
 			}
+		}
+
+		function findDecl(id) {
+			if (!id) return null;
+			let d = allDecls.find(x => x.uid === id);
+			if (!d) d = allDecls.find(x => x.uid === 'module:' + id);
+			return d;
 		}
 
 		function isSymbolVisible(d) {
@@ -1315,7 +1336,6 @@
 			"long": "signed 64-bit integer",
 			"int128": "signed 128-bit integer",
 			"iptr": "signed pointer-sized integer",
-			"isz": "signed pointer-sized integer",
 			"sz": "signed pointer-sized integer",
 			"char": "unsigned 8-bit integer",
 			"ushort": "unsigned 16-bit integer",
@@ -1325,11 +1345,15 @@
 			"uptr": "unsigned pointer-sized integer",
 			"usz": "unsigned pointer-sized integer",
 			"bool": "boolean value (true/false)",
+			"float16": "16-bit floating point",
+			"bfloat": "16-bit brain floating point",
 			"float": "32-bit floating point",
 			"double": "64-bit floating point",
 			"void": "no type",
 			"any": "any type",
+			"fault": "fault type",
 			"typeid": "runtime type identifier",
+			"untypedlist": "untyped list literal",
 			"String": "typedef inline char[]",
 			"ZString": "typedef inline char*"
 		};
@@ -1348,33 +1372,28 @@
 			'interface': 10,
 			'typedef': 11,
 			'variable': 12,
-			'constdef': 13
+			'constset': 13
 		};
 
 		function showTooltip(uid, event) {
-			const target = allDecls.find(d => d.uid === uid);
+			const target = findDecl(uid);
 			let docText = target && target.docs && target.docs.text ? target.docs.text : '';
 			if (!docText) return;
 
 			const tooltip = document.getElementById('module-tooltip');
 
-			// Position in opposite corner; edit: now on the upper opposite x axis
 			const x = event.clientX;
-			const y = event.clientY;
 			const vw = window.innerWidth;
-			const vh = window.innerHeight;
 
 			tooltip.className = 'module-tooltip';
 			if (x < vw / 2) {
-				// tooltip.classList.add(y < vh / 2 ? 'bottom-right' : 'top-right');
 				tooltip.classList.add('top-right');
 			} else {
-				// tooltip.classList.add(y < vh / 2 ? 'bottom-left' : 'top-left');
 				tooltip.classList.add('top-left');
 			}
 
 			tooltip.innerHTML = `
-				<div class="module-tooltip-title">${uid}</div>
+				<div class="module-tooltip-title">${target.name || uid}</div>
 				<div class="module-tooltip-content">${formatDocText(docText)}</div>
 			`;
 			tooltip.classList.add('show');
@@ -1389,7 +1408,7 @@
 				addOrMergeDeclaration({
 					name: moduleName,
 					kind: 'module',
-					uid: moduleName,
+					uid: 'module:' + moduleName,
 					visibility: 'public',
 					docs: mod.docs,
 					is_generic: mod.is_generic,
@@ -1398,7 +1417,7 @@
 					targetName: targetName === 'docs' ? 'default' : targetName
 				});
 
-				['functions', 'methods', 'macros', 'macro_methods', 'types', 'variables'].forEach(cat => {
+				['functions', 'methods', 'macros', 'attrdefs', 'macro_methods', 'types', 'variables'].forEach(cat => {
 					if (mod[cat]) {
 						mod[cat].forEach(decl => {
 							decl.moduleName = moduleName;
@@ -1452,7 +1471,7 @@
 			window.addEventListener('popstate', (e) => {
 				const uid = (e.state && e.state.uid) || decodeURIComponent(location.hash.slice(1));
 				if (uid) {
-					const target = allDecls.find(d => d.uid === uid);
+					const target = findDecl(uid);
 					if (target) renderDetails(target, true);
 					else renderModuleOverview();
 				} else {
@@ -1461,28 +1480,7 @@
 			});
 		}
 
-		function preprocessDecl(decl) {
-			if (!decl) return;
-			const fixMembers = (members) => {
-				if (!members) return;
-				members.forEach(m => {
-					if (m.is_vararg && m.type && m.type.name && m.type.name.endsWith('[]')) {
-						m.type.name = m.type.name.slice(0, -2) + '...';
-					}
-					if (m.members) fixMembers(m.members);
-					if (m.params) fixMembers(m.params);
-				});
-			};
-			fixMembers(decl.members);
-			if (decl.variants) {
-				decl.variants.forEach(v => {
-					if (v.decl) preprocessDecl(v.decl);
-				});
-			}
-		}
-
 		function addOrMergeDeclaration(decl) {
-			preprocessDecl(decl);
 			const cleanDecl = { ...decl };
 			delete cleanDecl.targetName;
 			const declJson = JSON.stringify(cleanDecl);
@@ -1543,17 +1541,17 @@
 		}
 
 		function renderModules() {
-			const modules = allDecls.filter(d => d.kind === 'module').sort((a, b) => a.uid.localeCompare(b.uid));
+			const modules = allDecls.filter(d => d.kind === 'module').sort((a, b) => a.name.localeCompare(b.name));
 			const container = document.getElementById('module-list');
-			const realModules = new Set(modules.map(m => m.uid));
+			const realModules = new Set(modules.map(m => m.name));
 
 			const root = {};
 			modules.forEach(m => {
-				const parts = m.uid.split('::');
+				const parts = m.name.split('::');
 				let node = root;
 				for (let i = 0; i < parts.length; i++) {
 					const part = parts[i];
-					if (!node[part]) node[part] = { uid: parts.slice(0, i + 1).join('::'), children: {} };
+					if (!node[part]) node[part] = { name: parts.slice(0, i + 1).join('::'), children: {} };
 					node = node[part].children;
 				}
 			});
@@ -1562,13 +1560,13 @@
 				let html = '';
 				Object.entries(nodeMap).sort(([a], [b]) => a.localeCompare(b)).forEach(([name, node]) => {
 					const hasChildren = Object.keys(node.children).length > 0;
-					const isReal = realModules.has(node.uid);
+					const isReal = realModules.has(node.name);
 
 					if (isReal) {
 						const color = getSubtleColor(name);
-						const nameHtml = formatHierarchicalName(node.uid, '::');
-						html += `<li class="item module-list-item" data-mod="${node.uid}"
-							onclick="closeSearch(); navigateTo('${node.uid}', true)"
+						const nameHtml = formatHierarchicalName(node.name, '::');
+						html += `<li class="item module-list-item" data-mod="${node.name}"
+							onclick="closeSearch(); navigateTo('module:${node.name}', true)"
 							style="cursor: pointer;">
 							<span class="item-name c3-module" style="white-space:nowrap;">${nameHtml}</span>
 						</li>`;
@@ -1625,7 +1623,7 @@
 
 					html += `
 						<div class="module-row"
-							 onclick="hideTooltip(); navigateTo('${m}')"
+							 onclick="hideTooltip(); navigateTo('module:${m}')"
 							 onmouseenter="showTooltip('${m}', event)"
 							 onmouseleave="hideTooltip()">
 							<span class="module-row-name">${displayHtml}</span>
@@ -1663,24 +1661,34 @@
 			let kindClass = `item-kind`;
 			if (d.kind === 'function') kindClass += ' kind-function';
 			else if (d.kind === 'macro') kindClass += ' kind-macro';
+			else if (d.kind === 'attribute') kindClass += ' kind-attribute';
 			else if (d.kind === 'struct') kindClass += ' kind-struct';
 			else if (d.kind === 'enum') kindClass += ' kind-enum';
 			const vis = d.visibility || 'public';
 			const visLabel = vis !== 'public' ? `<span class="item-visibility">[${vis}]</span>` : '';
+			const displayName = d.kind === 'module' ? d.name : d.uid;
 
 			li.innerHTML = `
-				<span class="item-name c3-${d.kind}">${d.uid} ${visLabel}</span>
+				<span class="item-name c3-${d.kind}">${displayName} ${visLabel}</span>
 				<span class="${kindClass}">${d.kind}</span>
 			`;
 			li.onclick = () => { closeSearch(); navigateTo(d.uid); };
 			return li;
 		}
 
+		function createFooter(remaining) {
+			const footer = document.createElement('li');
+			footer.className = 'item list-footer';
+			footer.style.justifyContent = 'center';
+			footer.style.color = '#888';
+			footer.innerText = `... and ${remaining} more`;
+			return footer;
+		}
+
 		function appendToList(newLimit) {
 			const list = document.getElementById('list');
-			// Remove the "... and X more" footer before appending
-			const footer = list.querySelector('.list-footer');
-			if (footer) footer.remove();
+			const existingFooter = list.querySelector('.list-footer');
+			if (existingFooter) existingFooter.remove();
 
 			for (let i = currentRendered.length; i < newLimit; i++) {
 				const d = currentFiltered[i];
@@ -1688,14 +1696,8 @@
 				list.appendChild(makeListItem(d, i));
 			}
 
-			// Re-add footer if there are still more items
 			if (currentFiltered.length > currentRendered.length) {
-				const footer = document.createElement('li');
-				footer.className = 'item list-footer';
-				footer.style.justifyContent = 'center';
-				footer.style.color = '#888';
-				footer.innerText = `... and ${currentFiltered.length - currentRendered.length} more`;
-				list.appendChild(footer);
+				list.appendChild(createFooter(currentFiltered.length - currentRendered.length));
 			}
 		}
 
@@ -1725,12 +1727,7 @@
 			}
 
 			if (items.length > limit) {
-				const footer = document.createElement('li');
-				footer.className = 'item list-footer';
-				footer.style.justifyContent = 'center';
-				footer.style.color = '#888';
-				footer.innerText = `... and ${items.length - limit} more`;
-				list.appendChild(footer);
+				list.appendChild(createFooter(items.length - limit));
 			}
 		}
 
@@ -1739,17 +1736,24 @@
 		}
 
 		const C3_KEYWORDS = new Set([
-			'asm', 'assert', 'break', 'case', 'cast', 'catch', 'const', 'continue', 'default', 'defer', 'do', 'else',
-			'enum', 'extern', 'false', 'fn', 'for', 'if', 'import', 'inline', 'local', 'macro', 'module', 'next',
-			'null', 'operator', 'private', 'public', 'return', 'static', 'struct', 'switch', 'true', 'typeid',
-			'using', 'var', 'while', 'bitstruct', 'fault', 'interface', 'union', 'try', 'foreach', 'nextcase', 'typedef', 'alias'
+			'alias', 'asm', 'assert', 'attrmacro', 'bitstruct', 'break', 'case',
+			'cast', 'catch', 'const', 'constset', 'continue', 'default', 'defer',
+			'do', 'else', 'enum', 'extern', 'false', 'fault', 'excuse', 'fn',
+			'for', 'foreach', 'foreach_r', 'if', 'import', 'inline', 'interface',
+			'lengthof', 'local', 'macro', 'module', 'next', 'nextcase', 'null', 'operator',
+			'private', 'public', 'return', 'static', 'struct', 'switch', 'tlocal', 'true',
+			'try', 'typedef', 'typeid', 'union', 'using', 'var', 'while',
+			'$assert', '$case', '$default', '$defined', '$echo', '$else', '$embed', '$endfor',
+			'$endforeach', '$endif', '$endswitch', '$eval', '$error', '$exec', '$expand', '$feat',
+			'$feature', '$for', '$foreach', '$if', '$include', '$reflect', '$stringify', '$switch',
+			'$Typefrom', '$Typeof', '$vaarg'
 		]);
 
 		const C3_TOKEN_TYPES = [
 			{ name: 'comment', regex: /\/\/.*|\/\*[\s\S]*?\*\//g },
 			{ name: 'string', regex: /"([^"\\]|\\.)*"|'([^'\\]|\\.)*'/g },
 			{ name: 'number', regex: /\b(0x[0-9a-fA-F]+|0b[01]+|\d+(\.\d+)?)\b/g },
-			{ name: 'word', regex: /@?\b[\w:]+\b/g }
+			{ name: 'word', regex: /[@$]?\b[\w:]+\b/g }
 		];
 
 		let symbolMapCache = null;
@@ -1806,8 +1810,10 @@
 						} else if (!isFieldAccess) {
 							const symbol = symbols[text];
 							if (symbol) {
-								cls = `c3-${symbol.kind}`;
-								if (/^[A-Z]/.test(text) || text.startsWith('@')) url = '#' + symbol.uid;
+								if (/^[A-Z]/.test(text) || text.startsWith('@')) {
+									cls = `c3-${symbol.kind}`;
+									url = '#' + symbol.uid;
+								}
 							}
 						}
 					}
@@ -1829,7 +1835,7 @@
 			// 1. Extract raw inline code blocks first to prevent them from being escaped or formatted by other markdown rules
 			const codes = [];
 			let processed = text.replace(/`([^`]+)`/g, (m, p1) => {
-				const placeholder = `\x00CODE_${codes.length}\x00`;
+				const placeholder = `\x00CODEBLOCK${codes.length}\x00`;
 				codes.push(`<code class="inline-code">${highlightC3(p1)}</code>`);
 				return placeholder;
 			});
@@ -1850,7 +1856,7 @@
 
 			// 6. Restore the preserved inline code blocks
 			for (let i = 0; i < codes.length; i++) {
-				escaped = escaped.replace(`\x00CODE_${i}\x00`, codes[i]);
+				escaped = escaped.replace(`\x00CODEBLOCK${i}\x00`, codes[i]);
 			}
 
 			return escaped;
@@ -1914,9 +1920,9 @@
 				renderModuleOverview();
 				return;
 			}
-			const target = allDecls.find(d => d.uid === uid);
+			const target = findDecl(uid);
 			if (target) {
-				history.pushState({ uid: uid }, '', '#' + uid);
+				history.pushState({ uid: target.uid }, '', '#' + target.uid);
 				renderDetails(target, skipSidebarScroll);
 			}
 		}
@@ -1977,7 +1983,8 @@
 			const openInNewTab = (e) => {
 				const el = e.target.closest('[data-uid],[data-mod],[onclick]');
 				if (!el) return;
-				let uid = el.dataset.uid || el.dataset.mod;
+				let uid = el.dataset.uid;
+				if (!uid && el.dataset.mod) uid = 'module:' + el.dataset.mod;
 				if (!uid && el.hasAttribute('onclick')) {
 					const match = el.getAttribute('onclick').match(/navigateTo\('([^']+)'\)/);
 					if (match) uid = match[1];
@@ -2060,17 +2067,20 @@
 					'func':     ['function', 'method'],
 					'function': ['function', 'method'],
 					'macro':    ['macro', 'macro_method'],
+					'attrmacro':['attribute'],
+					'attribute':['attribute'],
+					'attr':     ['attribute'],
 					'struct':   ['struct'],
 					'enum':     ['enum'],
 					'union':    ['union'],
-					'var':      ['variable', 'const', 'constdef'],
-					'const':    ['variable', 'const', 'constdef']
+					'var':      ['variable', 'const', 'constset'],
+					'const':    ['variable', 'const', 'constset']
 				};
 
 				const filtered = allDecls
 					.map(d => {
 						const nameLow = (d.name || '').toLowerCase();
-						const uidLow = d.uid.toLowerCase();
+						const uidLow = (d.kind === 'module' ? d.name : d.uid).toLowerCase();
 						let totalScore = 0, matchedAll = true, keywordMatch = false;
 
 						for (const w of words) {
@@ -2169,19 +2179,34 @@
 			});
 
 			const modContainer = document.getElementById('module-list');
-			const updateModIndicators = () => {
-				const top = document.getElementById('mod-indicator-top');
-				const bottom = document.getElementById('mod-indicator-bottom');
-				top.style.opacity = modContainer.scrollTop > 10 ? '1' : '0';
-				const remaining = modContainer.scrollHeight - modContainer.scrollTop - modContainer.clientHeight;
-				bottom.style.opacity = remaining > 10 ? '1' : '0';
-			};
+			const updateModIndicators = () => updateScrollIndicators(
+				modContainer,
+				document.getElementById('mod-indicator-top'),
+				document.getElementById('mod-indicator-bottom')
+			);
 			modContainer.addEventListener('scroll', updateModIndicators);
 			setTimeout(updateModIndicators, 100);
 		}
 
 
 
+
+		function renderAttrs(attrs) {
+			if (!attrs || attrs.length === 0) return '';
+			const html = attrs.map(a => {
+				const args = a.args ? `(${a.args.map(escapeHtml).join(', ')})` : '';
+				const name = a.uid
+					? `<a href="#" onclick="navigateTo('${a.uid}'); return false;" class="c3-attribute type-link" title="${a.uid}">${escapeHtml(a.name)}</a>`
+					: `<span class="c3-attribute">${escapeHtml(a.name)}</span>`;
+				return `${name}${args}`;
+			}).join(' ');
+			return `<span class="attr-list">${html}</span>`;
+		}
+
+		function withAttrs(html, attrs) {
+			const a = renderAttrs(attrs);
+			return a ? `${html} ${a}` : html;
+		}
 
 		function renderParams(params) {
 			const dMembers = params || [];
@@ -2190,17 +2215,22 @@
 					const bodyParams = renderParams(m.params);
 					return `<span class="c3-keyword">@body</span>(${bodyParams})`;
 				}
-				if (m.name === 'self') {
-					if (m.type) {
-						const selfType = renderTypeName(m.type);
-						return `${selfType} <span class="c3-variable">${m.is_ref ? '&' : ''}self</span>`;
-					}
-					return `<span class="c3-variable">${m.is_ref ? '&' : ''}self</span>`;
+				// Shorthand reference receiver: &self, &mutex, etc.
+				if (m.is_ref) {
+					return withAttrs(`<span class="c3-variable">&${m.name}</span>`, m.attributes);
 				}
-				const type = renderTypeName(m.type);
-				const name = m.name ? ` <span class="c3-variable">${m.is_ref ? '&' : ''}${m.name}</span>` : '';
-				let res = `${type}${name}`;
-				if (m.attributes) res += ` <span class="c3-attribute">${m.attributes.join(' ')}</span>`;
+				// Shorthand by-value receiver: self
+				if (m.name === 'self') {
+					return withAttrs(`<span class="c3-variable">self</span>`, m.attributes);
+				}
+				const isUntypedVararg = m.is_vararg && m.type && m.type.name === 'any...';
+				if (isUntypedVararg) {
+					return `<span class="c3-variable">${m.name || ''}...</span>`;
+				}
+				const type = m.type ? renderTypeName(m.type) : '';
+				const name = m.name ? `<span class="c3-variable">${m.name}</span>` : '';
+				let res = type ? (name ? `${type} ${name}` : type) : name;
+				res = withAttrs(res, m.attributes);
 				if (m.default_value) res += ` = <span class="c3-variable">${m.default_value}</span>`;
 				return res;
 			}).reduce((acc, current, index) => {
@@ -2211,17 +2241,21 @@
 		}
 
 		function buildSignature(d) {
+			const sig = buildSignatureBase(d);
+			return sig ? withAttrs(sig, d.attributes) : sig;
+		}
+
+		function buildSignatureBase(d) {
 			const localName = getLocalName(d.uid);
 
 			if (d.kind === 'function' || d.kind === 'macro' || d.kind === 'method' || d.kind === 'macro_method') {
 				const keyword = (d.kind === 'macro' || d.kind === 'macro_method') ? 'macro' : 'fn';
 				const params = renderParams(d.members);
 				const ret = d.return_type ? renderTypeName(d.return_type) : 'void';
-				const attrs = (d.attributes || []).map(a => `<span class="c3-attribute">${a}</span>`).join(' ');
 				const genericSuffix = (d.generic_parameters && d.generic_parameters.length > 0)
 					? ` <span class="c3-type">&lt;${d.generic_parameters.join(', ')}&gt;</span>`
 					: '';
-				return `<span class="c3-keyword">${keyword}</span> ${ret} <span class="c3-function">${localName}</span>(${params})${genericSuffix}${attrs ? ' ' + attrs : ''}`;
+				return `<span class="c3-keyword">${keyword}</span> ${ret} <span class="c3-function">${localName}</span>(${params})${genericSuffix}`;
 			}
 
 			if (d.kind === 'alias') {
@@ -2236,14 +2270,13 @@
 					return `<span class="c3-keyword">alias</span> <span class="c3-type">${localName}</span>`;
 				}
 			}
-
 			if (d.kind === 'distinct type') {
 				const inlineHtml = d.is_inline ? '<span class="c3-keyword">inline</span> ' : '';
 				const baseTypeStr = d.base_type ? renderTypeName(d.base_type) : '';
 				return `<span class="c3-keyword">typedef</span> <span class="c3-type">${localName}</span> = ${inlineHtml}${baseTypeStr}`;
 			}
 
-			if (d.kind === 'constant' || d.kind === 'global variable') {
+			if (d.kind === 'constant' || d.kind === 'global variable' || d.kind === 'variable') {
 				const keywordHtml = (d.kind === 'constant' || d.is_const) ? '<span class="c3-keyword">const</span> ' : '';
 				const typeStr = d.type ? renderTypeName(d.type) : '';
 				let res = `${keywordHtml}${typeStr ? typeStr + ' ' : ''}<span class="c3-variable">${localName}</span>`;
@@ -2253,7 +2286,7 @@
 				return res;
 			}
 
-			if (d.kind === 'enum' || d.kind === 'struct' || d.kind === 'union' || d.kind === 'bitstruct' || d.kind === 'fault' || d.kind === 'constdef' || d.kind === 'interface') {
+			if (d.kind === 'enum' || d.kind === 'struct' || d.kind === 'union' || d.kind === 'bitstruct' || d.kind === 'fault' || d.kind === 'constset' || d.kind === 'interface') {
 				let res = `<span class="c3-keyword">${d.kind}</span> <span class="c3-type">${localName}</span>`;
 				if (d.base_type && d.base_type.name) {
 					res += ` : ${renderTypeName(d.base_type)}`;
@@ -2268,13 +2301,19 @@
 				return res;
 			}
 
+			if (d.kind === 'attribute') {
+				const params = (d.members && d.members.length > 0) ? `(${renderParams(d.members)})` : '';
+				const target = d.target ? ` = <span class="c3-attribute">${escapeHtml(d.target)}</span>` : '';
+				return `<span class="c3-keyword">attrmacro</span> <span class="c3-macro">${localName}</span>${params}${target}`;
+			}
+
 			return null;
 		}
 
 		function buildHeaderHtml(d, vd) {
 			let html = `<div class="header-container">`;
 			html += `<span class="module-breadcrumb">Module: `;
-			html += `<a href="#" onclick="navigateTo('${d.moduleName}'); return false;"
+			html += `<a href="#" onclick="navigateTo('module:${d.moduleName}'); return false;"
 						class="module-link"
 						title="Go to module ${d.moduleName}">${d.moduleName}</a>`;
 			if (d.generic_parameters && d.generic_parameters.length > 0) {
@@ -2291,15 +2330,12 @@
 				html += `<span class="visibility-badge ${visClass}">${vis}</span>`;
 			}
 
-			if (d.is_generic && d.kind !== 'variable' && d.kind !== 'constdef') {
+			if (d.is_generic && d.kind !== 'variable' && d.kind !== 'constset') {
 				html += `<span class="generic-badge">generic</span>`;
 			}
 
 			if (d.attributes) {
-				d.attributes.forEach(a => html += `<span class="badge">${a}</span>`);
-			}
-			if (d.custom_attrs) {
-				d.custom_attrs.forEach(a => html += `<span class="badge c3-attribute">@${a.name}</span>`);
+				d.attributes.forEach(a => html += `<span class="badge c3-attribute">${escapeHtml(a.name)}</span>`);
 			}
 			html += `</div>`;
 
@@ -2311,6 +2347,12 @@
 				let typeInfo = '';
 				if (vd.return_type) {
 					typeInfo += ` <span style="font-size: 0.8em; opacity: 0.7;">Returns:</span> ${renderTypeName(vd.return_type)}`;
+				}
+				if (vd.docs && vd.docs.return) {
+					if (!vd.return_type) {
+						typeInfo += ` <span style="font-size: 0.8em; opacity: 0.7;">Returns:</span>`;
+					}
+					typeInfo += `<span style="font-size: 0.95em" class="doc-text">${vd.return_type ? ' - ' : ' '}${escapeHtml(vd.docs.return)}</span>`;
 				}
 				if (vd.base_type && vd.base_type.name) {
 					typeInfo += ` (base: ${renderTypeName(vd.base_type)})`;
@@ -2388,7 +2430,7 @@
 			}
 
 			const anyDesc = hasAnyDescription(vd.members);
-			const isFunction = vd.kind === 'function' || vd.kind === 'macro' || vd.kind === 'method' || vd.kind === 'macro_method' || (vd.kind === 'type_alias' && vd.return_type);
+			const isFunction = vd.kind === 'function' || vd.kind === 'macro' || vd.kind === 'method' || vd.kind === 'macro_method';
 			const hasAnyContract = isFunction && baseDocs && baseDocs.params && vd.members.some(m => {
 				const dp = baseDocs.params.find(p => p.name === m.name);
 				return dp && (dp.modifier || dp.by_ref);
@@ -2422,7 +2464,7 @@
 
 				if (m.kind === 'struct' || m.kind === 'union' || m.kind === 'bitstruct') {
 					let kindName = m.kind;
-					let nameStr = m.name ? ` <span class="c3-variable">${m.name}</span>` : '';
+					let nameStr = withAttrs(m.name ? ` <span class="c3-variable">${m.name}</span>` : '', m.attributes);
 					rowHtml += `<tr>`;
 					rowHtml += `<td class="col-type monospace" colspan="2">${prefix}<span class="c3-keyword">${kindName}</span>${nameStr}</td>`;
 					rowHtml += `<td class="doc-text">${desc}</td>`;
@@ -2441,7 +2483,7 @@
 						valStr = `<span class="c3-number">${escapeHtml(String(m.value))}</span>`;
 					}
 					rowHtml += `<tr>
-						<td class="col-name monospace bold c3-enum_constant">${prefix}${m.name || ''}</td>
+						<td class="col-name monospace bold c3-enum_constant">${prefix}${withAttrs(m.name || '', m.attributes)}</td>
 						<td class="col-type monospace">${valStr}</td>
 						<td class="doc-text">${desc}</td>
 					</tr>`;
@@ -2452,9 +2494,9 @@
 					if (vd.kind === 'interface') {
 						let paramsStr = m.params ? renderParams(m.params) : '';
 						nameStr += '(' + paramsStr + ')';
-						if (m.is_optional) {
-							attrHtml = `<span class="c3-keyword">@optional</span>`;
-						}
+						attrHtml = renderAttrs(m.attributes);
+					} else {
+						nameStr = withAttrs(nameStr, m.attributes);
 					}
 					rowHtml += `<tr>
 						${isFunc && hasAnyContract ? `<td class="col-mod">${modHtml}</td>` : ''}
@@ -2494,7 +2536,7 @@
 						}
 						
 						html += `<tr>
-							<td class="col-name monospace bold c3-enum_constant">${m.name || ''}</td>
+							<td class="col-name monospace bold c3-enum_constant">${withAttrs(m.name || '', m.attributes)}</td>
 							<td class="col-type monospace"><span class="c3-number">${escapeHtml(String(ordinal))}</span></td>`;
 						params.forEach((p, i) => {
 							let v = assoc_vals[i];
@@ -2509,7 +2551,7 @@
 					});
 					html += `</tbody></table>`;
 				}
-			} else if (vd.kind === 'constdef') {
+			} else if (vd.kind === 'constset') {
 				html += `<h3>Values</h3>`;
 				html += `<table class="contract-table">
 					<thead><tr>
@@ -2604,14 +2646,19 @@
 			return html;
 		}
 
+		function updateScrollIndicators(container, topEl, bottomEl) {
+			if (!container || !topEl || !bottomEl) return;
+			topEl.style.opacity = container.scrollTop > 10 ? '1' : '0';
+			const remaining = container.scrollHeight - container.scrollTop - container.clientHeight;
+			bottomEl.style.opacity = remaining > 10 ? '1' : '0';
+		}
+
 		function updateCtxIndicators() {
-			const rightSidebarContent = document.getElementById('right-sidebar-content');
-			const top = document.getElementById('ctx-indicator-top');
-			const bottom = document.getElementById('ctx-indicator-bottom');
-			if (!rightSidebarContent || !top || !bottom) return;
-			top.style.opacity = rightSidebarContent.scrollTop > 10 ? '1' : '0';
-			const remaining = rightSidebarContent.scrollHeight - rightSidebarContent.scrollTop - rightSidebarContent.clientHeight;
-			bottom.style.opacity = remaining > 10 ? '1' : '0';
+			updateScrollIndicators(
+				document.getElementById('right-sidebar-content'),
+				document.getElementById('ctx-indicator-top'),
+				document.getElementById('ctx-indicator-bottom')
+			);
 		}
 
 		function renderModuleContext(moduleName, isSidebar = false, currentUid = null) {
@@ -2748,7 +2795,7 @@
 			} else {
 				rightSidebar.style.display = 'flex';
 				rightSidebarContent.innerHTML = renderModuleContext(d.moduleName, true, d.uid);
-				rightSidebarContent.addEventListener('scroll', updateCtxIndicators);
+				rightSidebarContent.onscroll = updateCtxIndicators;
 				setTimeout(updateCtxIndicators, 100);
 
 				const selected = rightSidebarContent.querySelector('.member-item-selected');
@@ -2760,7 +2807,7 @@
 			document.getElementById('content').innerHTML = html;
 
 			// Sync left sidebar
-			const modName = d.kind === 'module' ? d.uid : d.moduleName;
+			const modName = d.moduleName;
 			document.querySelectorAll('.module-list-ul li').forEach(li => {
 				const isMatch = li.getAttribute('data-mod') === modName;
 				li.classList.toggle('selected', isMatch);

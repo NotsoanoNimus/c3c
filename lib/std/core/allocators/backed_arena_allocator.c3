@@ -76,18 +76,19 @@ fn void BackedArenaAllocator.reset(&self, sz mark)
 	ExtraPage *last_page = self.last_page;
 	while (last_page && last_page.mark > mark)
 	{
+		self.used = last_page.mark;
 		ExtraPage *to_free = last_page;
 		last_page = last_page.prev_page;
 		_free_page(self, to_free)!!;
 	}
 	self.last_page = last_page;
-	$if env::COMPILER_SAFE_MODE || env::ADDRESS_SANITIZER:
+	$if env::COMPILER_SAFE_MODE || $feat(ASAN):
 		if (!last_page)
 		{
 			sz cleaned = self.used - mark;
 			if (cleaned > 0)
 			{
-				$if env::COMPILER_SAFE_MODE && !env::ADDRESS_SANITIZER:
+				$if env::COMPILER_SAFE_MODE && !$feat(ASAN):
 					self.data[mark : cleaned] = 0xAA;
 				$endif
 				asan::poison_memory_region(&self.data[mark], (usz)cleaned);

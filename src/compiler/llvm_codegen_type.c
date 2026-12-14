@@ -25,7 +25,7 @@ static inline LLVMTypeRef llvm_type_from_decl(GenContext *c, Decl *decl)
 			UNREACHABLE_VOID
 		case DECL_TYPE_ALIAS:
 			return llvm_get_type(c, decl->type);
-		case DECL_CONSTDEF:
+		case DECL_CONSTSET:
 			return llvm_get_type(c, decl->enums.type_info->type);
 		case DECL_TYPEDEF:
 			return llvm_get_type(c, decl->distinct->type);
@@ -34,7 +34,7 @@ static inline LLVMTypeRef llvm_type_from_decl(GenContext *c, Decl *decl)
 			LLVMTypeRef *types = NULL;
 			LLVMTypeRef type = LLVMStructCreateNamed(c->context, decl->name ? decl->name : ".anon");
 			// Avoid recursive issues.
-			decl->type->backend_type = type;
+			llvm_set_backend_type(decl->type, type);
 			Decl **members = decl->strukt.members;
 			FOREACH(Decl *, member, members)
 			{
@@ -48,7 +48,7 @@ static inline LLVMTypeRef llvm_type_from_decl(GenContext *c, Decl *decl)
 			{
 				vec_add(types, llvm_const_padding_type(c, decl->strukt.padding));
 			}
-			LLVMStructSetBody(type, types, vec_size(types), decl->is_packed);
+			LLVMStructSetBody(type, types, vec_size(types), decl->strukt.is_packed);
 			ASSERT_SPANF(decl, llvm_abi_size(c, type) == type_size(decl->type), "Was %d, expected %d", (int)type_size(decl->type), (int)llvm_abi_size(c, type));
 			return type;
 		}
@@ -56,7 +56,7 @@ static inline LLVMTypeRef llvm_type_from_decl(GenContext *c, Decl *decl)
 		{
 			LLVMTypeRef type = LLVMStructCreateNamed(c->context, decl->name ? decl->name : ".anon");
 			// Avoid recursive issues.
-			decl->type->backend_type = type;
+			llvm_set_backend_type(decl->type, type);
 			Decl **members = decl->strukt.members;
 			if (vec_size(members))
 			{
@@ -66,12 +66,12 @@ static inline LLVMTypeRef llvm_type_from_decl(GenContext *c, Decl *decl)
 						llvm_get_type(c, lowered_member_type(rep_type)),
 						NULL
 				};
-				unsigned elements = 1;
+				int elements = 1;
 				if (decl->strukt.padding)
 				{
 					type_ref[elements++] = llvm_const_padding_type(c, decl->strukt.padding);
 				}
-				LLVMStructSetBody(type, type_ref, elements, decl->is_packed);
+				LLVMStructSetBody(type, type_ref, elements, decl->strukt.is_packed);
 			}
 			else
 			{
@@ -90,10 +90,10 @@ static inline LLVMTypeRef llvm_type_from_array(GenContext *context, Type *type)
 {
 	if (type->canonical != type)
 	{
-		return type->backend_type = llvm_get_type(context, type->canonical);
+		return llvm_set_backend_type(type, llvm_get_type(context, type->canonical));
 	}
 
-	return type->backend_type = LLVMArrayType(llvm_get_type(context, type->array.base), (unsigned)type->array.len);
+	return llvm_set_backend_type(type, LLVMArrayType(llvm_get_type(context, type->array.base), (unsigned)type->array.len));
 }
 
 
@@ -105,7 +105,7 @@ static void param_expand(GenContext *context, LLVMTypeRef** params_ref, Type *ty
 			UNREACHABLE_VOID
 		case TYPE_ARRAY:
 		case VECTORS:
-			for (ArraySize i = type->array.len; i > 0; i--)
+			for (ArrayIndex i = type->array.len; i > 0; i--)
 			{
 				param_expand(context, params_ref, type->array.base);
 			}
@@ -175,7 +175,7 @@ static inline void add_func_type_param(GenContext *c, ABIArgInfo *arg_info, LLVM
 		{
 			// Normal direct.
 			LLVMTypeRef coerce_type = llvm_get_type(c, type_uint);
-			for (unsigned idx = 0; idx < arg_info->direct_struct_expand; idx++)
+			for (int idx = 0; idx < arg_info->direct_struct_expand; idx++)
 			{
 				vec_add(*params, coerce_type);
 			}
@@ -246,12 +246,12 @@ LLVMTypeRef llvm_update_prototype_abi(GenContext *c, FunctionPrototype *prototyp
 	}
 
 	// Add in all of the required arguments.
-	for (unsigned i = 0; i < prototype->param_count; i++)
+	for (int i = 0; i < prototype->param_count; i++)
 	{
 		add_func_type_param(c, prototype->abi_args[i], params);
 	}
 
-	for (unsigned i = 0; i < prototype->param_vacount; i++)
+	for (int i = 0; i < prototype->param_vacount; i++)
 	{
 		add_func_type_param(c, prototype->abi_varargs[i], params);
 	}
@@ -281,7 +281,7 @@ bool llvm_types_are_similar(LLVMTypeRef original, LLVMTypeRef coerce)
 	if (original == coerce) return true;
 	if (LLVMGetTypeKind(original) != LLVMStructTypeKind) return false;
 	if (LLVMGetTypeKind(coerce) != LLVMStructTypeKind) return false;
-	unsigned types = LLVMCountStructElementTypes(original);
+	unsigned types = (unsigned)LLVMCountStructElementTypes(original);
 	if (types != LLVMCountStructElementTypes(coerce)) return false;
 	for (unsigned i = 0; i < types; i++)
 	{
@@ -292,15 +292,16 @@ bool llvm_types_are_similar(LLVMTypeRef original, LLVMTypeRef coerce)
 
 LLVMTypeRef llvm_get_type(GenContext *c, Type *any_type)
 {
-	if (any_type->backend_type)
+	LLVMTypeRef cached = llvm_get_cached_backend_type(any_type);
+	if (cached)
 	{
-		ASSERT(LLVMGetTypeContext(any_type->backend_type) == c->context && "Should have been purged");
-		return any_type->backend_type;
+		ASSERT(LLVMGetTypeContext(cached) == c->context && "Should have been purged");
+		return cached;
 	}
 	LoweredType *type = type_lowering(any_type);
 	if (type != any_type)
 	{
-		return any_type->backend_type = llvm_get_type(c, type);
+		return llvm_set_backend_type(any_type, llvm_get_type(c, type));
 	}
 	switch (any_type->type_kind)
 	{
@@ -310,49 +311,47 @@ LLVMTypeRef llvm_get_type(GenContext *c, Type *any_type)
 			UNREACHABLE_VOID
 		case TYPE_STRUCT:
 		case TYPE_UNION:
-			return any_type->backend_type = llvm_type_from_decl(c, any_type->decl);
+			return llvm_set_backend_type(any_type, llvm_type_from_decl(c, any_type->decl));
 		case TYPE_FUNC_RAW:
-			return any_type->backend_type = llvm_func_type(c, type_get_resolved_prototype(any_type));
+			return llvm_set_backend_type(any_type, llvm_func_type(c, type_get_resolved_prototype(any_type)));
 		case TYPE_VOID:
-			return any_type->backend_type = LLVMVoidTypeInContext(c->context);
+			return llvm_set_backend_type(any_type, LLVMVoidTypeInContext(c->context));
 		case TYPE_F64:
-			return any_type->backend_type = LLVMDoubleTypeInContext(c->context);
+			return llvm_set_backend_type(any_type, LLVMDoubleTypeInContext(c->context));
 		case TYPE_F16:
-			return any_type->backend_type = LLVMHalfTypeInContext(c->context);
+			return llvm_set_backend_type(any_type, LLVMHalfTypeInContext(c->context));
 		case TYPE_BF16:
-			return any_type->backend_type = LLVMBFloatTypeInContext(c->context);
+			return llvm_set_backend_type(any_type, LLVMBFloatTypeInContext(c->context));
 		case TYPE_F32:
-			return any_type->backend_type = LLVMFloatTypeInContext(c->context);
-		case TYPE_F128:
-			return any_type->backend_type = LLVMFP128TypeInContext(c->context);
+			return llvm_set_backend_type(any_type, LLVMFloatTypeInContext(c->context));
 		case ALL_SIGNED_INTS:
 		case ALL_UNSIGNED_INTS:
-			return any_type->backend_type = LLVMIntTypeInContext(c->context, any_type->builtin.bitsize);
+			return llvm_set_backend_type(any_type, LLVMIntTypeInContext(c->context, any_type->builtin.bitsize));
 		case TYPE_BOOL:
-			return any_type->backend_type = LLVMIntTypeInContext(c->context, 8U);
+			return llvm_set_backend_type(any_type, LLVMIntTypeInContext(c->context, 8U));
 		case TYPE_POINTER:
 		case TYPE_FUNC_PTR:
 			ASSERT(c->ptr_type);
-			return any_type->backend_type = c->ptr_type;
+			return llvm_set_backend_type(any_type, c->ptr_type);
 		case TYPE_ARRAY:
 		case TYPE_FLEXIBLE_ARRAY:
-			return any_type->backend_type = llvm_type_from_array(c, any_type);
+			return llvm_set_backend_type(any_type, llvm_type_from_array(c, any_type));
 		case TYPE_SLICE:
 		{
 			LLVMTypeRef array_type = LLVMStructCreateNamed(c->context, any_type->name);
 			LLVMTypeRef types[2] = { c->ptr_type, c->size_type };
 			LLVMStructSetBody(array_type, types, 2, false);
-			return any_type->backend_type = array_type;
+			return llvm_set_backend_type(any_type, array_type);
 		}
 		case TYPE_ANY:
 		{
 			LLVMTypeRef virtual_type = LLVMStructCreateNamed(c->context, any_type->name);
 			LLVMTypeRef types[2] = { c->ptr_type, c->typeid_type };
 			LLVMStructSetBody(virtual_type, types, 2, false);
-			return any_type->backend_type = virtual_type;
+			return llvm_set_backend_type(any_type, virtual_type);
 		}
 		case VECTORS:
-			return any_type->backend_type = LLVMVectorType(llvm_get_type(c, any_type->array.base), any_type->array.len);
+			return llvm_set_backend_type(any_type, LLVMVectorType(llvm_get_type(c, any_type->array.base), any_type->array.len));
 	}
 	UNREACHABLE;
 }
@@ -367,7 +366,7 @@ LLVMTypeRef llvm_get_coerce_type(GenContext *c, ABIArgInfo *arg_info)
 			LLVMTypeRef coerce_type = llvm_get_type(c, type_uint);
 			ASSERT(arg_info->direct_struct_expand > 1U && arg_info->direct_struct_expand < 10);
 			LLVMTypeRef refs[10];
-			for (unsigned i = 0; i < arg_info->direct_struct_expand; i++)
+			for (int i = 0; i < arg_info->direct_struct_expand; i++)
 			{
 				refs[i] = coerce_type;
 			}
@@ -425,9 +424,9 @@ LLVMTypeRef llvm_abi_type(GenContext *c, AbiType type)
 
 static inline LLVMValueRef llvm_generate_temp_introspection_global(GenContext *c, Type *type)
 {
-	ASSERT(!type->backend_typeid);
+	ASSERT(!llvm_get_cached_backend_typeid(type));
 	LLVMValueRef temp = LLVMAddGlobal(c->module, c->introspect_type, "tempid");
-	type->backend_typeid = LLVMBuildPtrToInt(c->builder, temp, c->typeid_type, "");
+	llvm_set_backend_typeid(type, LLVMBuildPtrToInt(c->builder, temp, c->typeid_type, ""));
 	return temp;
 }
 
@@ -440,7 +439,7 @@ static inline LLVMValueRef llvm_generate_introspection_global(GenContext *c, LLV
 
 	if (original_global)
 	{
-		ASSERT(type->backend_typeid);
+		ASSERT(llvm_get_cached_backend_typeid(type));
 	}
 	ASSERT(type == type->canonical);
 	Type *parent_type = type_find_parent_type(type);
@@ -451,7 +450,7 @@ static inline LLVMValueRef llvm_generate_introspection_global(GenContext *c, LLV
 		scratch_buffer_append("$ct.");
 		type_mangle_introspect_name_to_buffer(type);
 		global_name = LLVMAddGlobal(c->module, c->introspect_type, scratch_buffer_to_string());
-		type->backend_typeid = LLVMBuildPtrToInt(c->builder, global_name, c->typeid_type, "");
+		llvm_set_backend_typeid(type, LLVMBuildPtrToInt(c->builder, global_name, c->typeid_type, ""));
 	}
 	LLVMValueRef values[INTROSPECT_INDEX_TOTAL] = {
 			[INTROSPECT_INDEX_KIND] = LLVMConstInt(c->byte_type, introspect_type, false),
@@ -493,10 +492,10 @@ static inline LLVMValueRef llvm_generate_introspection_global(GenContext *c, LLV
 	}
 	else
 	{
-		type->backend_typeid = LLVMBuildPtrToInt(c->builder, global_name, c->typeid_type, "");
+		llvm_set_backend_typeid(type, LLVMBuildPtrToInt(c->builder, global_name, c->typeid_type, ""));
 	}
 	c->builder = builder;
-	return type->backend_typeid;
+	return llvm_get_cached_backend_typeid(type);
 }
 static LLVMValueRef llvm_get_introspection_for_builtin_type(GenContext *c, Type *type, IntrospectType introspect_type, int bits)
 {
@@ -515,7 +514,7 @@ static LLVMValueRef llvm_get_introspection_for_enum(GenContext *c, Type *type)
 	bool is_dynamic = decl->is_dynamic;
 
 	Decl **enum_vals = decl->enums.values;
-	unsigned elements = vec_size(enum_vals);
+	int elements = vec_size(enum_vals);
 	Decl **associated_values = decl->enums.parameters;
 	if (is_external && is_dynamic)
 	{
@@ -527,7 +526,7 @@ static LLVMValueRef llvm_get_introspection_for_enum(GenContext *c, Type *type)
 	LLVMValueRef *values = elements ? malloc_arena(elements * sizeof(LLVMValueRef)) : NULL;
 
 	bool obfuscate = decl->obfuscate;
-	for (unsigned i = 0; i < elements; i++)
+	for (int i = 0; i < elements; i++)
 	{
 		assert(values);
 		const char *name = enum_vals[i]->name;
@@ -552,12 +551,12 @@ static LLVMValueRef llvm_get_introspection_for_enum(GenContext *c, Type *type)
 
 	LLVMValueRef val = llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_ENUM, type_base(type), elements, names, is_external);
 
-	unsigned count = vec_size(associated_values);
-	for (unsigned ai = 0; ai < count; ai++)
+	int count = vec_size(associated_values);
+	for (int ai = 0; ai < count; ai++)
 	{
 		LLVMTypeRef val_type = NULL;
 		bool mixed = false;
-		for (unsigned i = 0; i < elements; i++)
+		for (int i = 0; i < elements; i++)
 		{
 			assert(values);
 			BEValue value;
@@ -585,7 +584,7 @@ static LLVMValueRef llvm_get_introspection_for_enum(GenContext *c, Type *type)
 		llvm_set_linkonce(c, global_ref);
 		LLVMSetInitializer(global_ref, associated_value_arr);
 		LLVMSetGlobalConstant(global_ref, true);
-		associated_value->backend_ref = global_ref;
+		llvm_decl_set_ref(associated_value, global_ref);
 	}
 	c->builder = builder;
 	return val;
@@ -616,14 +615,15 @@ static LLVMValueRef llvm_get_introspection_for_struct_union(GenContext *c, Type 
 
 LLVMValueRef llvm_get_typeid(GenContext *c, Type *type)
 {
-	if (type->backend_typeid) return type->backend_typeid;
+	LLVMValueRef cached = llvm_get_cached_backend_typeid(type);
+	if (cached) return cached;
 
 	switch (type->type_kind)
 	{
 		case TYPE_OPTIONAL:
 			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_OPTIONAL, type->optional, 0, NULL, false);
 		case TYPE_FLEXIBLE_ARRAY:
-			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_ARRAY, type->array.base, 0, NULL, false);
+			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_ARRAY, type->array.base->canonical, 0, NULL, false);
 		case VECTORS:
 			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_VECTOR, type->array.base, type->array.len, NULL, false);
 		case TYPE_ARRAY:
@@ -637,11 +637,11 @@ LLVMValueRef llvm_get_typeid(GenContext *c, Type *type)
 		case TYPE_POINTER:
 			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_POINTER, type->pointer, 0, NULL, false);
 		case TYPE_TYPEDEF:
-			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_DISTINCT, type_inline(type), 0, NULL, false);
+			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_DISTINCT, type_inline(type)->canonical, 0, NULL, false);
 		case TYPE_ENUM:
 			return llvm_get_introspection_for_enum(c, type);
-		case TYPE_CONSTDEF:
-			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_CONSTDEF, type_inline(type), vec_size(type->decl->enums.values), NULL, false);
+		case TYPE_CONSTSET:
+			return llvm_generate_introspection_global(c, NULL, type, INTROSPECT_TYPE_CONSTSET, type_inline(type)->canonical, vec_size(type->decl->enums.values), NULL, false);
 		case TYPE_STRUCT:
 		case TYPE_UNION:
 			return llvm_get_introspection_for_struct_union(c, type);
@@ -658,7 +658,7 @@ LLVMValueRef llvm_get_typeid(GenContext *c, Type *type)
 		case TYPE_BITSTRUCT:
 		{
 			LLVMValueRef ref = llvm_generate_temp_introspection_global(c, type);
-			return llvm_generate_introspection_global(c, ref, type, INTROSPECT_TYPE_BITSTRUCT, type->decl->strukt.container_type->type, 0, NULL, false);
+			return llvm_generate_introspection_global(c, ref, type, INTROSPECT_TYPE_BITSTRUCT, type->decl->strukt.container_type->type->canonical, 0, NULL, false);
 		}
 		case TYPE_ALIAS:
 			return llvm_get_typeid(c, type->canonical);
