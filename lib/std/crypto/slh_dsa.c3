@@ -6,8 +6,6 @@
 //
 module std::crypto::slh_dsa;
 
-// TODO: Remove after added to STDLIB
-import std::crypto::shake;
 
 enum SlhDsaHashType
 {
@@ -284,6 +282,9 @@ alias KeyPair = SlhDsaKeyPair{NODE_BITS};
 
 <*
  Algorithm 21.
+
+ @return? entropy::SECURE_RANDOM_UNAVAILABLE : "The delegated RNG wasn't available or failed to fully populate the output buffer."
+ @return? TIMEOUT : "The secure RNG failed to populate the buffer in a reasonable time."
 *>
 fn KeyPair? keygen() @public
 {
@@ -302,6 +303,7 @@ fn KeyPair? keygen() @public
 
  @return? entropy::SECURE_RANDOM_UNAVAILABLE
  	: "The cryptographically-secure PRNG is not available. You can either set `hedged` to `false`, or provide your own `additional_randomness` to continue."
+ @return? TIMEOUT : "The secure RNG failed to populate the buffer in a reasonable time."
 *>
 fn char[]? sign(Allocator allocator, PrivateKey privkey, char[] message, char[] context = {},
 	bool hedged = true, Node additional_randomness = {}) @public => @pool()
@@ -325,6 +327,7 @@ fn char[]? sign(Allocator allocator, PrivateKey privkey, char[] message, char[] 
 
  @return? entropy::SECURE_RANDOM_UNAVAILABLE
  	: "The cryptographically-secure PRNG is not available. You can either set `hedged` to `false`, or provide your own `additional_randomness` to continue."
+ @return? TIMEOUT : "The secure RNG failed to populate the buffer in a reasonable time."
  @return? NOT_FOUND : "The pre-hash type is not valid."
 *>
 fn char[]? hash_sign(Allocator allocator, PrivateKey privkey, char[] message, SlhDsaPreHashType pre_hash,
