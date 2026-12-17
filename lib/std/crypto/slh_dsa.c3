@@ -35,13 +35,6 @@ module std::crypto::slh_dsa @private;
 
 import std::math, std::bits;
 
-<*
- Compile-time 'ceil' implementation.
-
- @require $val < uint::max
-*>
-macro uint @ct_ceil($val) @const => (uint)$val + ((double)(uint)$val < $val ? 1 : 0);
-
 // TODO: the below can be done w/ bitcast
 <*
  Algorithm 2.
@@ -555,6 +548,9 @@ fn Node chain(Node input, uint128 index, uint128 steps, PublicKey pubkey, SlhDsa
 
 <*
  Algorithm 6.
+
+ @param privkey
+ @param [&inout] adrs
 *>
 fn Node wots_pk_gen(PrivateKey privkey, SlhDsaAddress* adrs)
 {
@@ -577,6 +573,10 @@ fn Node wots_pk_gen(PrivateKey privkey, SlhDsaAddress* adrs)
 
 <*
  Algorithm 7.
+
+ @param m
+ @param privkey
+ @param [&inout] adrs
 *>
 fn Node[WOTS_LEN] wots_sign(Node m, PrivateKey privkey, SlhDsaAddress* adrs)
 {
@@ -684,6 +684,12 @@ fn XmssSignature xmss_sign(Node m, PrivateKey privkey, uint128 index, SlhDsaAddr
 
 <*
  Algorithm 11.
+
+ @param index
+ @param sig
+ @param m
+ @param pubkey
+ @param [&inout] adrs
 *>
 fn Node xmss_pk_from_sig(uint128 index, XmssSignature sig, Node m, PublicKey pubkey, SlhDsaAddress* adrs)
 {
@@ -778,7 +784,7 @@ fn bool ht_verify(Node m, HypertreeSignature sig, PublicKey pubkey, uint128 inde
 
 // const uint FORS_K = PARAMS.k;
 // const uint FORS_T = (uint)math::pow(2, (int)PARAMS.a); // TODO: not a constant value - is this even necessary?
-const uint FORS_DIGEST_LEN = @ct_ceil((PARAMS.a * PARAMS.k) / 8.0);
+const uint FORS_DIGEST_LEN = (uint)math::@ceil((PARAMS.a * PARAMS.k) / 8.0d);
 
 struct ForsPrivateSet @packed
 {
@@ -795,6 +801,10 @@ fn bool ForsSignature.eq(&self, ForsSignature other) @operator(==) => member_eq(
 
 <*
  Algorithm 14.
+
+ @param privkey
+ @param [&inout] adrs
+ @param index
 *>
 fn Node fors_sk_gen(PrivateKey privkey, SlhDsaAddress* adrs, uint128 index)
 {
@@ -807,6 +817,11 @@ fn Node fors_sk_gen(PrivateKey privkey, SlhDsaAddress* adrs, uint128 index)
 
 <*
  Algorithm 15.
+
+ @param privkey
+ @param node_index
+ @param node_height
+ @param [&inout] adrs
 *>
 fn Node fors_node(PrivateKey privkey, uint128 node_index, uint128 node_height, SlhDsaAddress* adrs)
 {
@@ -906,9 +921,9 @@ fn KeyPair keygen_internal(Node sk_seed, Node sk_prf, Node pk_seed)
 	return { pubkey, privkey };
 }
 
-const uint DIGEST_SPAN = @ct_ceil((PARAMS.k * PARAMS.a) / 8.0);
-const uint TREE_SPAN = @ct_ceil((PARAMS.h - PARAMS.h / PARAMS.d) / 8.0);
-const uint LEAF_SPAN = @ct_ceil(PARAMS.h / (8.0 * PARAMS.d));
+const uint DIGEST_SPAN = (uint)math::@ceil((PARAMS.k * PARAMS.a) / 8.0d);
+const uint TREE_SPAN = (uint)math::@ceil((PARAMS.h - PARAMS.h / PARAMS.d) / 8.0d);
+const uint LEAF_SPAN = (uint)math::@ceil(PARAMS.h / (8.0d * PARAMS.d));
 
 <*
  Algorithm 19.
