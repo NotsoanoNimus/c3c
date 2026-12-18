@@ -1859,11 +1859,8 @@ typedef struct
 	bool ignore_deprecation : 1;
 	SourceLocId in_if_resolution;
 	Decl **opt_returns;
-	union
-	{
-		Decl *attr_declaration;
-		Decl *current_function;
-	};
+	Decl *attr_declaration;
+	Decl *current_function;
 } CallEnv;
 
 typedef struct JumpTarget_
@@ -1900,7 +1897,6 @@ struct SemaContext_
 		Expr **macro_varargs;
 		bool macro_has_vaargs;
 		Decl **macro_params;
-		bool macro_has_ensures;
 		Decl** ct_locals;
 	};
 	Type *rtype;
@@ -2827,7 +2823,6 @@ bool sema_resolve_type_info(SemaContext *context, TypeInfo *type_info, ResolveTy
 bool sema_unresolved_type_is_generic(SemaContext *context, TypeInfo *type_info);
 
 bool use_ansi(void);
-bool android_uses_ndk(void);
 void print_error_at_loc(SourceLoc *loc, const char *message, ...);
 void print_error_at(SourceLocId loc, const char *message, ...);
 void print_deprecation_at(SourceLocId loc, const char *message, ...);

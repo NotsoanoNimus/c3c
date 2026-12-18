@@ -565,11 +565,19 @@ static void llvm_emit_for_cond(GenContext *c, Expr *cond, LLVMBasicBlockRef cond
 }
 void llvm_emit_for_stmt(GenContext *c, Ast *ast)
 {
+	if (llvm_basic_block_is_unused(c->current_block)) return;
+
 	DEBUG_PUSH_LEXICAL_SCOPE(c, ast->loc);
 	// First, emit all inits.
 	if (ast->for_stmt.init)
 	{
 		llvm_emit_ignored_expr(c, exprptr(ast->for_stmt.init));
+	}
+
+	if (!c->current_block || llvm_basic_block_is_unused(c->current_block))
+	{
+		DEBUG_POP_LEXICAL_SCOPE(c);
+		return;
 	}
 
 	// Skipping first cond? This is do-while semantics
@@ -1747,9 +1755,7 @@ LLVMValueRef llvm_get_panic_function(GenContext *c, PanicFunction id, Type **typ
 	func = LLVMAddFunction(c->module, name, type);
 	llvm_attribute_add(c, func, attribute_id.noinline, -1);
 	llvm_attribute_add(c, func, attribute_id.noreturn, -1);
-	llvm_attribute_add(c, func, attribute_id.nounwind, -1);
-	llvm_attribute_add_int(c, func, attribute_id.uwtable, UWTABLE, -1);
-	if (c->debug.enable_stacktrace) llvm_attribute_add_string(c, func, "frame-pointer", "all", -1);
+	llvm_add_common_function_attributes(c, func);
 
 	panic_variant_add(id, types, value_count);
 	return func;

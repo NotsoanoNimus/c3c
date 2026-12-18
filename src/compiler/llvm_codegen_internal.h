@@ -112,6 +112,7 @@ typedef struct GenContext_
 	LLVMValueRef *destructors;
 	LLVMValueRef *no_strip;
 	LLVMValueRef *compiler_used;
+	LLVMAttributeRef *function_attributes;
 	ReusableConstant *reusable_constants;
 	const char *ir_filename;
 	const char *object_filename;
@@ -363,12 +364,6 @@ void gencontext_init_file_emit(GenContext *c, CompilationUnit *unit);
 void gencontext_end_file_emit(GenContext *c, CompilationUnit *ast);
 void gencontext_end_module(GenContext *context);
 
-
-#ifndef LLVMCreateTypeAttribute
-LLVMAttributeRef LLVMCreateTypeAttribute(LLVMContextRef C, unsigned KindID,
-										 LLVMTypeRef type_ref);
-#endif
-
 LLVMBuilderRef llvm_create_builder(GenContext *c);
 LLVMValueRef llvm_get_ref(GenContext *c, Decl *decl);
 
@@ -434,6 +429,7 @@ void llvm_attribute_add_range(GenContext *c, LLVMValueRef value_to_add_attribute
 void llvm_attribute_add(GenContext *c, LLVMValueRef value_to_add_attribute_to, unsigned attribute, int index);
 void llvm_attribute_add_call(GenContext *c, LLVMValueRef call, unsigned attribute, int index, int64_t value);
 void llvm_attribute_add_call_type(GenContext *c, LLVMValueRef call, unsigned attribute, int index, LLVMTypeRef type);
+void llvm_add_common_function_attributes(GenContext *c, LLVMValueRef function);
 void llvm_attribute_add_string(GenContext *c, LLVMValueRef value_to_add_attribute_to, const char *attribute, const char *value, int index);
 void llvm_attribute_add_type(GenContext *c, LLVMValueRef value_to_add_attribute_to, unsigned attribute, LLVMTypeRef type, int index);
 void llvm_attribute_add_int(GenContext *c, LLVMValueRef value_to_add_attribute_to, unsigned attribute, uint64_t val, int index);

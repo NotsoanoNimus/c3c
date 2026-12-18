@@ -19,7 +19,14 @@
 - Improve warning when a method is defined in a module with more hidden visibility than the defined type. #2965
 - `abort` now always prints a message, even on -Oz #3442.
 - Remove `c3c clean`, `c3c clean-run`, `c3c dist`, since they didn't do anything. May be reintroduced later for incremental compilation.
- 
+- Add `--apple-cpu` setting for MacOS and iOS aarch64.
+- Building for iOS on MacOS uses `cc` as linker by default.
+- Quote `-isysroot` argument on MacOS.
+- Support for `android-arm` on the C backend.
+- For LLVM, add attributes currently on the TargetMachine on the function, like Clang.
+- Custom attributes (`attrmacro`) may have default parameter values. #3289
+- Updated custom short help.
+
 ### Fixes
 - Compiler runs out of mem for some input to the wide string conversion functions #3721
 - `--stdlib` no longer forces `--emit-stdlib=yes`.
@@ -27,10 +34,30 @@
 - Fix possible memory leaks on error paths in `io::read_fully`, `io::read_tiny_bytearray`, `io::read_short_bytearray`, `String.to_utf16`, `String.to_utf32`
 - C sources with the same file name in different directories no longer overwrite each other's object files. #1592
 - XDG reading didn't properly handle escapes, and absolute paths in user-dirs.dirs used to lose their leading `/`.
+- `linker=cc` would incorrectly pick the MacOS SDK.
+- Private globals in the standard library were duplicated when linking with a C3 static library, e.g. `random::srand` could be ignored.
+- atexit wrappers had weak linkage.
+- Delete trailing debug info.
+- Fix issue for loops, where if the loop was unreachable, code lowering would crash.
+- Race in `Thread.create` on Linux and Android, a detached thread could run with the wrong function or argument.
+- C backend: struct members could clash with C header macros.
+- `@ensure` on macros was only checked when it could be folded at compile time. It is now checked at runtime as well. #2132
+- Fixed incorrect macro `@ensure` contracts (`mem::set`, `mem::set_inline`, `enum_by_name`, `array::concat`, `ease::@clamped`).
+- Rethrow `!` in a macro `@require` was accepted, and in a function `@require` it was only rejected at a call.
+- Calling a method that takes `self` as `out`, `inout` or `drop` on `return` in an `@ensure` is now an error.
+- `$$LINE` in a global could give the line of a macro call when the global was first used from inside that macro.
+- `$$FILE` in an attribute on a local variable crashed the compiler.
+- `$$FILE` and `$$MODULE` in a global could give the file or module of whatever first referenced it.
+- `@if` is no longer allowed in an `attrmacro`: it removed declarations too late, which could crash the compiler.
+- `$$LINE` in an `attrmacro` gives the line where the attribute is used, like in a macro.
+- `process::run` now prints the child's stdout and stderr instead of swallowing them, use `process::DISCARD` to silence them.
+- `process::run` and `run_capture_stdout` hung on large output. #3744
 
 ### Stdlib changes
+- Add `process::DISCARD`.
 - `base64::decode` now only accepts the canonical representation of trailing bits #3694
 - Added `path::cache_directory`, `path::config_directory` and `path::data_directory`.
+- Complete libc bindings for POSIX semaphore interfaces, covered `LINUX`, `DARWIN`, `ANDROID`, `FREEBSD`, `OPENBSD` and `NETBSD` platforms.
 
 ## 0.8.7 Change list
 
